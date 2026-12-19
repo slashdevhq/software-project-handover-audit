@@ -316,6 +316,8 @@ Only if it's yours or you have permission to review it.
 | A technical lead to own the decisions and the team's direction | [Outsourced CTO](https://slashdev.io/outsourced-cto) |
 | To keep an older system and add new tools beside it | [How side-by-side modernization works](https://slashdev.io/playbooks/side-by-side-modernizing-legacy-industry-erps) |
 
+Taking over a project now? **[Book a call](https://slashdev.io/book)**.
+
 ---
 
 ## License
