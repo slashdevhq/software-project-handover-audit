@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+"""What did you get? A read-only look at a project you are taking over.
+
+    python3 handover.py path/to/the/project
+
+Every result is "found", "not found" or "couldn't check", with a question for
+the previous team. There is no score, and no verdict on anybody. It works
+offline, changes nothing, runs none of the project's code, never opens .env
+files, and never prints the names or emails of the people who wrote the code.
+
+Exit codes: 0 = the report was printed, 2 = it could not run.
+"""
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict, namedtuple
+from pathlib import Path
+
+FOUND, MISSING, UNKNOWN = "found", "not found", "couldn't check"
+Row = namedtuple("Row", "title status details question")
+
+YEAR = 365 * 86400
+OLD_CODE = 2 * YEAR          # code files with no change for this long are counted
+OLD_BRANCH = YEAR // 2       # the same for branches that were never merged
+LARGE = 5_000_000            # bytes. Files in git above this are listed
+MAX_READ = 2_000_000         # bytes. Bigger files are counted as "not opened"
+GIT_SECONDS = 120            # give up on one git command after this
+
+LANGUAGES = {
+    ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript", ".vue": "Vue", ".svelte": "Svelte", ".astro": "Astro",
+    ".py": "Python", ".php": "PHP", ".rb": "Ruby", ".go": "Go", ".rs": "Rust", ".java": "Java",
+    ".kt": "Kotlin", ".swift": "Swift", ".m": "Objective-C", ".dart": "Dart", ".cs": "C#", ".vb": "Visual Basic",
+    ".c": "C", ".h": "C", ".cpp": "C++", ".ex": "Elixir", ".exs": "Elixir", ".scala": "Scala", ".pl": "Perl",
+    ".sql": "SQL", ".sh": "Shell", ".html": "HTML", ".css": "CSS", ".scss": "CSS",
+}
+SKIP_DIRS = {".git", "node_modules", "vendor", "bower_components", "Pods", "venv", ".venv", "__pycache__", "dist",
+             "build", "out", "target", ".next", ".nuxt", ".dart_tool", ".gradle", ".terraform", "coverage"}
+
+# ---------- Reading the folder ----------
+
+Folder = namedtuple("Folder", "files texts skipped unreadable nested_git")
+EXAMPLE_ENV = re.compile(r"(?:^|\.)env(?:\.[\w-]+)*\.(?:example|sample|template|dist)$|^(?:example|sample)\.env$")
+
+
+def base(rel):
+    return rel.rsplit("/", 1)[-1]
+
+
+def parent(rel):
+    return rel.rsplit("/", 1)[0] if "/" in rel else "."
+
+
+def is_code(rel):
+    return Path(rel).suffix.lower() in LANGUAGES
+
+
+def is_env_file(name):
+    """True for files that may hold live passwords. These are never opened."""
+    low = name.lower()
+    if EXAMPLE_ENV.search(low):
+        return False
+    return low.endswith((".env", ".envrc")) or low.startswith(".env") or (low.startswith("env.") and not is_code(low))
+
+
+def wanted(rel):
+    """Only these are opened: code, setup notes, package lists, build files and example settings."""
+    name = base(rel).lower()
+    if is_env_file(name) or re.search(r"\.min\.(?:js|css)$", name):
+        return False
+    return bool(is_code(rel) or EXAMPLE_ENV.search(name) or is_setup_note(rel) or is_package_list(rel)
+                or name in (".gitattributes", ".gitmodules") or is_ci(rel))
+
+
+def read_text(path):
+    """Text of an ordinary file, or None if it's too big. Links, pipes and devices are never opened."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return None
+        data = handle.read(MAX_READ + 1)
+    if len(data) > MAX_READ:
+        return None
+    utf16 = data[:2] in (b"\xff\xfe", b"\xfe\xff")
+    return data.decode("utf-16" if utf16 else "utf-8-sig", errors="replace").replace("\r\n", "\n")
+
+
+def read_folder(root):
+    files, texts, skipped, unreadable, nested = [], {}, Counter(), [], 0
+
+    def rel(path):
+        return Path(path).relative_to(root).as_posix()
+
+    for folder, dirs, names in os.walk(root, onerror=lambda e: unreadable.append(rel(e.filename))):
+        here = Path(folder)
+        nested += here != root and (".git" in dirs or ".git" in names)
+        links = [d for d in dirs if (here / d).is_symlink()]
+        skipped["links"] += len(links)
+        for d in dirs:
+            if d in SKIP_DIRS and d != ".git" and d not in links:
+                skipped[f"'{d}' folders"] += 1
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and d not in links)
+        for name in sorted(names):
+            path = here / name
+            try:
+                mode = path.lstat().st_mode
+                if not stat.S_ISREG(mode):
+                    skipped["links" if stat.S_ISLNK(mode) else "special files"] += 1
+                    continue
+                files.append(rel(path))
+                if is_env_file(name):
+                    skipped[".env files"] += 1
+                elif wanted(rel(path)):
+                    text = read_text(path)
+                    if text is None:
+                        skipped[f"text files over {MAX_READ // 1_000_000} MB"] += 1
+                    else:
+                        texts[rel(path)] = text
+            except OSError:
+                unreadable.append(rel(path))
+    return Folder(files, texts, +skipped, unreadable, nested)
+
+
+def live_lines(text):
+    """The text without lines that are only a comment. Keeps '#[test]', which is code in Rust and PHP."""
+    return "\n".join(line for line in text.split("\n") if line.lstrip().startswith("#[")
+                     or not line.lstrip().startswith(("//", "#", "*", "/*", "--", "<!--")))
+
+
+def plural(n, word, many=None):
+    return f"{n:,} {word if n == 1 else many or word + 's'}"
+
+
+def some(items, limit=5):
+    items = list(items)
+    return ", ".join(items[:limit]) + (f" and {len(items) - limit} more" if len(items) > limit else "")
+
+
+# ---------- What the files show ----------
+
+def check_languages(f):
+    title, question = "Languages and size", "Which parts are live today, and which are unfinished?"
+    count, lines = Counter(), Counter()
+    for rel, text in f.texts.items():
+        if is_code(rel):
+            language = LANGUAGES[Path(rel).suffix.lower()]
+            count[language] += 1
+            lines[language] += sum(1 for line in text.split("\n") if line.strip())
+    if not count:
+        return Row(title, MISSING, ["No code in a language this tool knows"], question)
+    return Row(title, FOUND, [f"{name}: {plural(count[name], 'file')}, {plural(n, 'line')}" for name, n in lines.most_common(8)], question)
+
+
+STARTER = re.compile(r"bootstrapped with \[?`?create-|# React \+ (?:TypeScript \+ )?Vite|Laravel is a web application framework")
+SETUP_HEADING = re.compile(r"(?i)\b(?:install\w*|set ?up|getting started|quick ?start|run|running|develop\w*|locally|local)\b")
+
+
+def is_setup_note(rel):
+    name = Path(base(rel).lower())
+    return name.stem in ("readme", "install", "setup", "contributing") and name.suffix in ("", ".md", ".txt", ".rst", ".adoc")
+
+
+def has_setup_section(text):
+    lines = text.split("\n")
+    for line, after in zip(lines, lines[1:] + [""]):
+        heading = re.match(r"\s{0,3}(?:#+|=+)\s+\S", line) or (line.strip() and re.match(r"\s{0,3}(?:={3,}|-{3,})\s*$", after))
+        if heading and SETUP_HEADING.search(line):
+            return True
+    return False
+
+
+def check_setup(f):
+    title, notes = "Setup instructions", []
+    question = "Can someone new follow these steps on a clean computer and get it running? Please show us once."
+    for rel in filter(is_setup_note, f.texts):
+        text = f.texts[rel]
+        if STARTER.search(text):
+            notes.append(f"{rel}: looks like the page that came with the starter kit, not notes about this project")
+        elif (has_setup_section(text) or base(rel).lower().startswith(("install", "setup"))) and re.search(r"`|^(?: {4}|\t)\S|\$ ", text, re.M):
+            return Row(title, FOUND, [f"{rel}: has a setup section with commands. We didn't try them"], question)
+        else:
+            notes.append(f"{rel}: no setup section with commands that we recognize")
+    return Row(title, MISSING, notes[:5] or ["No README or setup file"], question)
+
+
+MANIFESTS = {
+    "package.json": ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"),
+    "composer.json": ("composer.lock",), "gemfile": ("Gemfile.lock",), "pipfile": ("Pipfile.lock",),
+    "pyproject.toml": ("poetry.lock", "uv.lock", "pdm.lock"), "go.mod": ("go.sum",), "cargo.toml": ("Cargo.lock",),
+    "pubspec.yaml": ("pubspec.lock",), "podfile": ("Podfile.lock",),
+}
+
+
+def is_requirements(rel):
+    return bool(re.search(r"(?i)(?:^|/)requirements[^/]*\.txt$", rel))
+
+
+def is_package_list(rel):
+    return base(rel).lower() in MANIFESTS or is_requirements(rel)
+
+
+def packages(rel, text):
+    """Package names listed in one file, or None when the file can't be understood."""
+    name = base(rel).lower()
+    if name in ("package.json", "composer.json"):
+        try:
+            data = json.loads(text)
+            keys = ("dependencies", "devDependencies") if name == "package.json" else ("require",)
+            return [dep for key in keys for dep in (data.get(key) or {}) if dep != "php" and not dep.startswith("ext-")]
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            return None
+    text = live_lines(text)
+    if is_requirements(rel):
+        return re.findall(r"(?m)^[ \t]*([A-Za-z0-9][\w.-]*)", text)
+    if name in ("gemfile", "podfile"):
+        return re.findall(r"(?m)^[ \t]*(?:gem|pod)[ \t]+['\"]([^'\"\n]+)", text)
+    if name == "go.mod":
+        return re.findall(r"(?m)^(?:require)?[ \t]+([\w.-]+\.[\w.-]+/\S+)[ \t]+v\d", text)
+    # The rest use [section] or section: headings
+    found, section = [], ""
+    for line in text.split("\n"):
+        heading = re.match(r"\[+([\w.-]+)\]+|([\w-]+):\s*$", line)
+        if heading:
+            section = heading.group(1) or heading.group(2)
+        elif section == "project" and re.match(r"dependencies\s*=\s*\[", line):
+            found += re.findall(r"['\"]([A-Za-z0-9][\w.-]*)", line)
+            section = "project" if line.rstrip().endswith("]") else "project list"
+        elif section == "project list":
+            found += re.findall(r"^\s*['\"]([A-Za-z0-9][\w.-]*)", line)
+            section = "project" if line.strip() == "]" else section
+        elif section in ("dependencies", "packages", "tool.poetry.dependencies"):
+            entry = re.match(r"(?: {2})?([\w-]+)\s*[:=]", line)
+            if entry and entry.group(1) not in ("python", "flutter"):
+                found.append(entry.group(1))
+    return found
+
+
+def check_lockfiles(f):
+    title, question = "Lockfiles (the exact version of every package)", "Which exact versions run on the live system today?"
+    good, bad, broken, names = [], [], [], set(f.files)
+    for rel in filter(is_package_list, f.texts):
+        listed = packages(rel, f.texts[rel])
+        if listed is None:
+            broken.append(f"{rel}: can't be read as a package list")
+        elif listed and is_requirements(rel):
+            loose = [line for line in live_lines(f.texts[rel]).split("\n")
+                     if re.match(r"\s*[A-Za-z0-9]", line) and "==" not in line and " @ " not in line]
+            (bad if loose else good).append(f"{rel}: " + (f"{plural(len(loose), 'package')} with no exact version" if loose else "exact versions"))
+        elif listed:
+            places = [parent(rel)] + [p.as_posix() for p in Path(parent(rel)).parents]
+            lock = next((n for p in places for n in MANIFESTS[base(rel).lower()] if (n if p == "." else f"{p}/{n}") in names), None)
+            (good if lock else bad).append(f"{rel}: " + (lock or "no lockfile"))
+    rows = [Row(title, status, notes, question) for status, notes in ((FOUND, good), (MISSING, bad), (UNKNOWN, broken)) if notes]
+    return rows or [Row(title, MISSING, ["No packages listed in a format this tool knows"], question)]
+
+
+TEST_PATH = re.compile(r"(?i:(?:^|/)(?:tests?|__tests__|specs?|e2e|cypress|integration_test)/|[._-](?:test|spec)\.\w+$|(?:^|/)tests?(?:_\w+)?\.py$)"
+                       r"|Tests?\.(?:php|java|kt|cs|swift)$")
+TEST_CODE = re.compile(r"\b(?:def test|func [Tt]est|it\(|test\(|describe\(|testWidgets\(|public function test|fun test)|@Test\b|#\[(?:\w+::)?[Tt]est\]"
+                       r"|\[(?:Fact|Test|TestMethod|Theory)\]|\bRSpec\b|^[ \t]*(?:it|describe|test) ['\"]|\b(?:it|test)\.each\b", re.M)
+
+
+def check_tests(f):
+    title, question = "Tests", "Do the tests pass today, and what do they leave out?"
+    in_place = [r for r in f.texts if is_code(r) and TEST_PATH.search(r)]
+    real = [r for r in in_place if TEST_CODE.search(live_lines(f.texts[r]))]
+    if real:
+        return Row(title, FOUND, [f"{plural(len(real), 'test file')}: {some(real, 3)}. We didn't run them"], question)
+    return Row(title, MISSING, [f"{plural(len(in_place), 'file')} in test folders, but no test we recognize" if in_place else "No test files"], question)
+
+
+def is_ci(rel):
+    return bool(re.search(r"(?i)^\.github/workflows/[^/]+\.ya?ml$|^\.circleci/config\.ya?ml$|^(?:\.gitlab-ci|\.travis|azure-pipelines|"
+                          r"bitbucket-pipelines|buildspec|cloudbuild|codemagic)\.ya?ml$|^jenkinsfile$", rel))
+
+
+RUNS_TESTS = re.compile(
+    r"(?i)\b(?:npm|yarn|pnpm|bun)(?: run)? (?:t|test(?:[:-][\w:-]+)?)(?!\w)|\b(?:tox|nox|pytest|phpunit|vitest|jest|rspec|unittest|playwright test|cypress run)\b|"
+    r"\b(?:manage\.py|artisan|composer|rails|rake|go|cargo|flutter|dart|dotnet|swift|make) test\b|\bnode --test\b|"
+    r"\b(?:mvnw?|gradlew?)\b[^\n]*\b(?:test|verify|check)\b|\bxcodebuild\b[^\n]*\btest\b")
+NOT_A_TEST_RUN = re.compile(r"^\s*-?\s*name:.*|\becho\b.*|\b(?:pip3?|npm|yarn|pnpm|bun|gem|composer) (?:install|add|i|require)\b[^&|;\n]*", re.M)
+
+
+def check_automation(f):
+    title, question = "Automated build that runs the tests", "What has to pass before a change goes live, and who can skip it?"
+    builds = [r for r in f.texts if is_ci(r)]
+    if not builds:
+        return Row(title, MISSING, ["No automated build file that we know. It may be set up on a website instead"], question)
+    running = [r for r in builds if RUNS_TESTS.search(NOT_A_TEST_RUN.sub("", live_lines(f.texts[r])))]
+    if running:
+        return Row(title, FOUND, [f"{some(running)}: has a test command. We can't see if it's switched on or passing"], question)
+    return Row(title, MISSING, [f"{some(builds)}: there's an automated build, but no test command we recognize"], question)
+
+
+def check_migrations(f):
+    title, question = "Database migrations (the steps that build the database)", "Does the live database match these files, or was it also changed by hand?"
+    steps = [r for r in f.files if Path(r).suffix.lower() in (".sql", ".py", ".php", ".js", ".ts", ".rb", ".go", ".cs")
+             and base(r) not in ("__init__.py", "env.py")
+             and (set(r.lower().split("/")[:-1]) & {"migrations", "migration", "migrate"} or "alembic/versions/" in r.lower())]
+    if steps:
+        return Row(title, FOUND, [f"{plural(len(steps), 'file')} in {some(sorted({parent(r) for r in steps}), 3)}"], question)
+    schema = [r for r in f.files if base(r).lower() in ("schema.sql", "schema.rb", "schema.prisma", "structure.sql")]
+    return Row(title, MISSING, ["No migration files" + (f", but there is a database layout in {some(schema)}" if schema else "")], question)
+
+
+# ---------- Settings and outside services ----------
+
+NAME = r"([A-Z][A-Z0-9_]{1,80})(?![\w])"
+QUOTED = r"\s*['\"]" + NAME + r"['\"]"
+READS_SETTING = [re.compile(p) for p in (
+    r"\b(?:process|import\.meta)\.env\??\." + NAME, r"\bprocess\.env(?:\?\.)?\[" + QUOTED,
+    r"\benviron(?:\.get\(|\[)" + QUOTED, r"\b(?:getenv|Getenv|LookupEnv|env|env::var|fromEnvironment|GetEnvironmentVariable|env\.get)\(" + QUOTED,
+    r"\bENV(?:\.fetch\(|\[)" + QUOTED, r"\$_(?:ENV|SERVER)\[" + QUOTED)]
+NOT_SETTINGS = {"NODE_ENV", "PATH", "HOME", "CI", "PWD", "DEV", "PROD", "MODE", "SSR", "BASE_URL",
+                "REQUEST_METHOD", "REQUEST_URI", "HTTP_HOST", "REMOTE_ADDR", "DOCUMENT_ROOT", "PHP_SELF", "HTTPS"}
+
+
+def looks_like_a_key(name):
+    """Sometimes a real key is typed where its name should be. Don't repeat it."""
+    return "_" not in name and len(name) >= 16 and any(c.isdigit() for c in name)
+
+
+def example_names(text):
+    """Setting names in an example file. Values are thrown away, also when they run over several lines."""
+    names, closing = set(), None
+    for line in text.split("\n"):
+        if closing:
+            closing = None if closing in line else closing
+            continue
+        m = re.match(r"\s*(?:#\s*)?(?:export\s+)?" + NAME + r"\s*=(?!=)(.*)", line)
+        value = (m.group(2) if m else line).strip()
+        if "-----BEGIN" in value and "-----END" not in value:
+            closing = "-----END"
+        elif m and value[:1] in ("'", '"') and value.count(value[0]) == 1:
+            closing = value[0]
+        if m:
+            names.add(m.group(1))
+    return names
+
+
+def settings(f):
+    in_code, in_examples, examples = set(), set(), []
+    for rel, text in f.texts.items():
+        if EXAMPLE_ENV.search(base(rel).lower()):
+            examples.append(rel)
+            in_examples |= example_names(text)
+        elif is_code(rel):
+            text = live_lines(text)
+            for pattern in READS_SETTING:
+                in_code |= set(pattern.findall(text))
+            for group in re.findall(r"\{([^{}]{1,2000})\}\s*=\s*process\.env\b", text):
+                in_code |= set(re.findall(r"(?:^|,)\s*" + NAME, group))
+    return in_code - NOT_SETTINGS, in_examples - NOT_SETTINGS, examples
+
+
+def check_settings(f):
+    title = "Settings the app needs (names only)"
+    question = "Where is each live value stored, who can see it, and which ones should we replace?"
+    in_code, in_examples, examples = settings(f)
+    hidden = {n for n in in_code | in_examples if looks_like_a_key(n)}
+    notes = []
+    if in_examples - hidden:
+        notes.append(f"Listed in {some(examples, 3)}: {some(sorted(in_examples - hidden), 40)}")
+    if in_code - in_examples - hidden:
+        notes.append(f"Used in the code but not in an example file: {some(sorted(in_code - in_examples - hidden), 40)}")
+    if hidden:
+        notes.append(f"{plural(len(hidden), 'name')} not shown, because it could be a real key")
+    return Row(title, FOUND if notes else MISSING, notes or ["No settings we recognize in the code or an example file"], question)
+
+
+# Service: package names, setting names, web addresses
+SERVICES = {
+    "Stripe (payments)": (r"stripe|@stripe/.*|stripe/stripe-php|.*/stripe-go.*|flutter_stripe", r"STRIPE_", r"api\.stripe\.com"),
+    "PayPal (payments)": (r".*paypal.*", r"PAYPAL_", r"api(?:-m)?\.(?:sandbox\.)?paypal\.com"),
+    "Amazon Web Services": (r"boto3|aws-sdk.*|@aws-sdk/.*|aws/aws-sdk-php|.*/aws-sdk-go.*", r"AWS_|S3_", r"\.amazonaws\.com"),
+    "Google Cloud": (r"google-cloud-.*|@google-cloud/.*", r"GCP_|GOOGLE_CLOUD_", r"storage\.googleapis\.com"),
+    "Google Maps": (r".*google[-_]?maps.*", r"GOOGLE_MAPS?_", r"maps\.googleapis\.com"),
+    "Microsoft Azure": (r"azure-.*|@azure/.*", r"AZURE_", r"\.azure\.com|\.core\.windows\.net"),
+    "Firebase": (r"firebase.*|@firebase/.*|@react-native-firebase/.*|cloud_firestore", r"FIREBASE_", r"\.firebaseio\.com"),
+    "Supabase": (r"supabase.*|@supabase/.*", r"SUPABASE_", r"\.supabase\.co"),
+    "SendGrid (email)": (r"@sendgrid/.*|sendgrid.*", r"SENDGRID_", r"api\.sendgrid\.com"),
+    "Mailgun (email)": (r".*mailgun.*", r"MAILGUN_", r"api\.(?:eu\.)?mailgun\.net"),
+    "Postmark (email)": (r".*postmark.*", r"POSTMARK_", r"api\.postmarkapp\.com"),
+    "Resend (email)": (r"resend", r"RESEND_", r"api\.resend\.com"),
+    "Mailchimp (email)": (r".*mailchimp.*", r"MAILCHIMP_", r"api\.mailchimp\.com"),
+    "An email server (SMTP)": (r"nodemailer", r"SMTP_|MAIL_HOST", r"smtp\.\w+\.com"),
+    "Twilio (texts and calls)": (r"twilio.*|.*/twilio-go", r"TWILIO_", r"api\.twilio\.com"),
+    "OpenAI": (r"openai|openai-php/.*", r"OPENAI_", r"api\.openai\.com"),
+    "Anthropic (Claude)": (r"anthropic|@anthropic-ai/.*", r"ANTHROPIC_", r"api\.anthropic\.com"),
+    "Auth0 (login)": (r".*auth0.*", r"AUTH0_", r"\.auth0\.com"),
+    "Clerk (login)": (r"@clerk/.*", r"CLERK_", r"api\.clerk\.com"),
+    "Sentry (error alerts)": (r"@sentry/.*|sentry.*", r"SENTRY_", r"\.sentry\.io"),
+    "Algolia (search)": (r".*algolia.*", r"ALGOLIA_", r"\.algolia\.net"),
+    "Cloudinary (images)": (r".*cloudinary.*", r"CLOUDINARY_", r"\.cloudinary\.com"),
+    "HubSpot": (r".*hubspot.*", r"HUBSPOT_", r"api\.hubapi\.com"),
+    "Salesforce": (r"jsforce|simple-salesforce", r"SALESFORCE_|SFDC_", r"\.salesforce\.com"),
+    "Shopify": (r"@shopify/.*|shopify.*", r"SHOPIFY_", r"\.myshopify\.com"),
+    "Slack": (r"@slack/.*|slack[-_]sdk", r"SLACK_", r"hooks\.slack\.com|slack\.com/api"),
+    "Google Analytics": (r"react-ga.*", r"GA_|GOOGLE_ANALYTICS_", r"google-analytics\.com|googletagmanager\.com"),
+    "A database": (r"pg|mysql2?|psycopg.*|mongodb|mongoose|prisma|@prisma/client|sqlalchemy", r"DATABASE_URL|DB_HOST|POSTGRES_|MYSQL_|MONGO\w*_",
+                   r"\.mongodb\.net"),
+    "Redis": (r"redis|ioredis|predis/predis", r"REDIS_", r"\.upstash\.io"),
+}
+
+
+def check_services(f):
+    title, question = "Outside services named in the code", "Whose account is each one in, who pays for it, and what breaks if it stops?"
+    in_code, in_examples, _ = settings(f)
+    names = [n for n in sorted(in_code | in_examples) if not looks_like_a_key(n)]
+    listed = {rel: packages(rel, f.texts[rel]) or [] for rel in filter(is_package_list, f.texts)}
+    code = {rel: live_lines(text) for rel, text in f.texts.items() if is_code(rel)}
+    notes = []
+    for service, (package, prefix, address) in SERVICES.items():
+        where = [rel for rel, deps in listed.items() if any(re.fullmatch(package, dep.lower()) for dep in deps)]
+        where += [f"setting {n}" for n in names if re.match(rf"(?:NEXT_PUBLIC_|VITE_|REACT_APP_|EXPO_PUBLIC_)?(?:{prefix})", n)]
+        where += [rel for rel, text in code.items() if re.search(address, text)]
+        if where:
+            notes.append(f"{service}: {some(where, 2)}")
+    return Row(title, FOUND if notes else MISSING, notes or [f"None of the {len(SERVICES)} services this tool knows"], question)
+
+
+DEPLOY = re.compile(
+    r"(?i)(?:^|/)(?:dockerfile(?:\.\w+)?|(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml|vercel\.json|netlify\.toml|fly\.toml|render\.ya?ml|procfile|app\.yaml|"
+    r"serverless\.ya?ml|chart\.ya?ml|kustomization\.ya?ml|capfile|deploy(?:-\w+)?\.(?:sh|php|ya?ml)|appspec\.ya?ml|wrangler\.(?:toml|jsonc?)|"
+    r"railway\.(?:json|toml)|amplify\.yml|firebase\.json|cloudbuild\.ya?ml|fastfile|eas\.json|ecosystem\.config\.c?js|[\w-]+\.tf)$")
+
+
+def check_deploy(f):
+    found = [r for r in f.files if DEPLOY.search(r)]
+    return Row("Deploy files", FOUND if found else MISSING, [some(found, 8) if found else "None that we know. Someone may be putting it live by hand"],
+               "Please put one small change live while we watch. How do you undo it?")
+
+
+def check_elsewhere(f):
+    question = "Can you give us every other code repository and file store this project needs?"
+    notes = []
+    modules = len(re.findall(r"(?m)^\s*url\s*=", f.texts.get(".gitmodules", "")))
+    if modules:
+        notes.append(f"{plural(modules, 'linked repository', 'linked repositories')} (git submodules). You need access to each one")
+    if any(re.search(r"(?m)^[^#\n]*filter=lfs", t) for r, t in f.texts.items() if base(r) == ".gitattributes"):
+        notes.append("Some files are kept in Git LFS, a separate store. Your copy may hold only pointers to them")
+    if f.nested_git:
+        notes.append(f"{plural(f.nested_git, 'other git repository', 'other git repositories')} inside this folder. Run this tool on each one")
+    return Row("Code or files kept somewhere else", FOUND if notes else MISSING, notes or ["No linked repositories or Git LFS"], question)
+
+
+# ---------- What the git history shows ----------
+
+class Git:
+    """Runs git commands that only read. A project's own git settings can name programs to run, so those are switched off."""
+    OFF = ["core.hooksPath=" + os.devnull, "core.fsmonitor=false", "core.pager=cat", "core.alternateRefsCommand=", "diff.external=",
+           "log.showSignature=false", "log.mailmap=false", "i18n.logOutputEncoding=UTF-8", "safe.bareRepository=explicit"]
+
+    def __init__(self, root):
+        self.root, self.program = root, shutil.which("git")
+        # Never run a "git" that came with the project
+        if self.program and Path(self.program).resolve().is_relative_to(root):
+            self.program = None
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0",
+                        GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="none", GIT_PAGER="cat", GIT_NO_REPLACE_OBJECTS="1",
+                        GIT_CEILING_DIRECTORIES=str(root.parent))
+
+    def __call__(self, *args, send=None):
+        """Output as text, or None if git failed, took too long or isn't there."""
+        command = [self.program, "--no-pager", "-C", str(self.root)]
+        for setting in self.OFF:
+            command += ["-c", setting]
+        feed = {"stdin": subprocess.DEVNULL} if send is None else {"input": send.encode("utf-8", "surrogateescape")}
+        try:
+            done = subprocess.run(command + list(args), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=GIT_SECONDS, **feed)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout.decode("utf-8", "surrogateescape") if done.returncode == 0 else None
+
+
+Change = namedtuple("Change", "when person files")
+
+
+def read_changes(git):
+    """Every change on the open branch. People become anonymous groups here, and nothing after this prints them."""
+    mark = secrets.token_hex(16)  # random, so text in the history can't pretend to be a new change
+    out = git("log", "--no-merges", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z",
+              f"--format=tformat:%x00{mark}%x00%ct%x00%ae%x00%an%x00", "HEAD", "--")
+    if out is None:
+        return None, 0
+    raw, bots = [], 0
+    for block in out.split(f"\0{mark}\0")[1:]:
+        when, email, name, *files = block.split("\0")
+        if "[bot]" in name + email:
+            bots += 1
+            email = name = ""
+        raw.append((int(when), email.strip().lower(), " ".join(name.lower().split()), {p.lstrip("\n") for p in files} - {""}))
+    # The same email, or the same full name, counts as one person
+    group = {}
+
+    def find(key):
+        while group.setdefault(key, key) != key:
+            key = group[key]
+        return key
+
+    for _, email, name, _ in raw:
+        if " " in name:
+            group[find(("name", name))] = find(("email", email))
+    return [Change(when, find(("email", email)) if email or name else None, files) for when, email, name, files in raw], bots
+
+
+def age(seconds):
+    days = int(max(0, seconds) // 86400)
+    if days < 1:
+        return "less than a day"
+    if days < 60:
+        return plural(days, "day")
+    return plural(days // 30, "month") if days < 730 else plural(days // 365, "year")
+
+
+def check_people(changes, bots, now):
+    title, question = "Who made the recent changes (counts only)", "Who else could fix this if the person who knows it best is away?"
+    people = [c for c in changes if c.person]
+    if not people:
+        return Row(title, MISSING, ["No changes made by people"], question)
+    newest = max(c.when for c in people)
+    recent = [c for c in people if c.when > newest - YEAR]
+    by_person, owners = Counter(c.person for c in recent), defaultdict(set)
+    for c in recent:
+        for path in c.files:
+            owners[path].add(c.person)
+    alone = Counter(next(iter(who)) for who in owners.values() if len(who) == 1)
+    notes = [f"Newest change: {age(now - newest)} ago" if newest <= now + 86400
+             else "The newest change is dated in the future, so treat these dates with care",
+             f"In the 12 months before that: {plural(len(recent), 'change')} by {plural(len(by_person), 'person', 'people')}"]
+    if len(by_person) > 1:
+        notes.append(f"The busiest person made {by_person.most_common(1)[0][1]:,} of those {len(recent):,} changes")
+        if alone:
+            notes.append(f"{plural(len(owners), 'file')} changed. {alone.most_common(1)[0][1]:,} of them were changed by the same one person and nobody else")
+    if bots:
+        notes.append(f"{plural(bots, 'change')} by bots left out")
+    notes.append("This counts changes, not effort or quality")
+    return Row(title, FOUND, notes, question)
+
+
+def check_old_code(git, changes, now):
+    title, question = f"Code with no change for {OLD_CODE // YEAR} years", "Which parts are finished and stable, not used any more, or hard to change?"
+    tree = git("ls-tree", "-r", "-z", "--name-only", "HEAD")
+    if tree is None:
+        return Row(title, UNKNOWN, ["Git couldn't list the files"], question)
+    last = {}
+    for c in changes:
+        for path in c.files:
+            last[path] = max(c.when, last.get(path, c.when))
+    code = [p for p in tree.split("\0") if is_code(p) and not set(p.split("/")) & SKIP_DIRS]
+    old = sorted((p for p in code if p in last and last[p] < now - OLD_CODE), key=last.get)
+    if old:
+        return Row(title, FOUND, [f"{len(old):,} of {plural(len(code), 'code file')}, oldest first: {some(old)}"], question)
+    return Row(title, MISSING, [f"None of the {plural(len(code), 'code file')}"], question)
+
+
+USUAL_MAIN = ("main", "master", "trunk", "develop")
+
+
+def check_branches(git, now):
+    title, question = "Branches that were never merged", "Is there unfinished or live work that isn't in the main branch?"
+    out = git("for-each-ref", "--format=%(refname)%00%(committerdate:unix)%00%(symref)", "refs/heads", "refs/remotes")
+    head = git("rev-parse", "--symbolic-full-name", "HEAD")
+    if out is None or head is None:
+        return Row(title, UNKNOWN, ["Git couldn't list the branches"], question)
+
+    def short(ref):  # refs/heads/x and refs/remotes/origin/x are the same branch
+        return ref.split("/", 2 if ref.startswith("refs/heads/") else 3)[-1]
+
+    refs, main = {}, None
+    for line in out.split("\n"):
+        ref, when, target = (line.split("\0") + ["", ""])[:3]
+        if target:
+            main = short(target) if ref == "refs/remotes/origin/HEAD" else main
+        elif when:
+            refs[ref] = int(when)
+    names = {short(r) for r in refs}
+    if main not in names:
+        main = next((n for n in USUAL_MAIN if n in names), short(head.strip()))
+    bases = [r for r in refs if short(r) == main]
+    loose = git("for-each-ref", "--format=%(refname)", *[f"--no-merged={b}" for b in bases], "refs/heads", "refs/remotes") if bases else None
+    if loose is None:
+        return Row(title, UNKNOWN, ["Git couldn't compare the branches with a main branch"], question)
+    newest = {}
+    for ref in loose.split("\n"):
+        if ref in refs:
+            newest[short(ref)] = max(refs[ref], newest.get(short(ref), 0))
+    shown = main if main in USUAL_MAIN else "the main branch"
+    if not newest:
+        return Row(title, MISSING, [f"{plural(len(names), 'branch', 'branches')} in this copy, nothing unmerged. Ask if there are others online"], question)
+    old = sum(when < now - OLD_BRANCH for when in newest.values())
+    return Row(title, FOUND, [f"{len(newest)} of {plural(len(names), 'branch', 'branches')} in this copy not merged into {shown}. "
+                              f"{old} of them had no change for 6 months",
+                              "Work merged with 'squash' can show up here too. Branch names aren't printed, because they often include a person's name"],
+               question)
+
+
+def check_large(git):
+    title, question = f"Files over {LARGE // 1_000_000} MB in git, now or in the past", "Were backups or customer data ever saved in git?"
+    listed = git("rev-list", "--objects", "--all", "--")
+    sizes = git("cat-file", "--batch-check=%(objecttype) %(objectsize) %(rest)", send=listed) if listed is not None else None
+    tree = git("ls-tree", "-r", "-z", "--name-only", "HEAD")
+    if sizes is None or tree is None:
+        return Row(title, UNKNOWN, ["Some files in the history are missing or can't be read"], question)
+    big, now_there = Counter(), set(tree.split("\0"))
+    for line in sizes.split("\n"):
+        kind, size, path = (line.split(" ", 2) + ["", "", ""])[:3]
+        if kind == "blob" and int(size) > LARGE:
+            big[path] = max(big[path], int(size))
+    if not big:
+        return Row(title, MISSING, ["None"], question)
+    return Row(title, FOUND, [some(f"{path} ({size / 1_000_000:.0f} MB, {'still there' if path in now_there else 'only in the history or another branch'})"
+                                   for path, size in big.most_common())], question)
+
+
+def check_history(root, nested):
+    git, now = Git(root), time.time()
+
+    def cant(why):
+        return [Row("Change history (git)", UNKNOWN, [why, "So we couldn't check people, old code, branches or large files"],
+                    "Can we have the full code repository with its history, not just a copy of the files?")]
+
+    if (root / ".git").is_symlink() or not (root / ".git").is_dir():
+        if os.path.lexists(root / ".git"):
+            return cant("This is a linked copy. Run the tool on the main copy of the repository")
+        return cant("This folder has no git history of its own. " + (
+            "There are git repositories inside it, so run the tool on each one" if nested else "If it's part of a bigger project, use the top folder"))
+    if not git.program:
+        return cant("Git isn't installed, or the only one found is inside this project")
+    if git("rev-parse", "--git-dir") is None:
+        return cant("Git wouldn't open this folder. It may be damaged, or belong to another user of this computer")
+    if git("rev-parse", "--verify", "HEAD^{commit}") is None:
+        return cant("The open branch has no changes saved in it")
+    if (git("rev-parse", "--is-shallow-repository") or "").strip() != "false":
+        return cant("This copy holds only the latest part of the history. Get a full copy and run it again")
+    changes, bots = read_changes(git)
+    if changes is None:
+        return cant("Git couldn't read the whole history in time, or part of it is missing")
+    first = min((c.when for c in changes), default=now)
+    return [Row("Change history (git)", FOUND, [f"{plural(len(changes), 'change')} on the open branch. The first was {age(now - first)} ago"],
+                "Is this the full history, or was the project moved here from somewhere else?"),
+            check_people(changes, bots, now), check_old_code(git, changes, now), check_branches(git, now), check_large(git)]
+
+
+# ---------- Run and report ----------
+
+def audit(root):
+    root = Path(root).resolve()
+    folder = read_folder(root)
+    rows = [check_languages(folder), check_setup(folder), *check_lockfiles(folder), check_tests(folder), check_automation(folder),
+            check_migrations(folder), check_settings(folder), check_services(folder), check_deploy(folder), check_elsewhere(folder)]
+    if folder.unreadable:  # we can't say "not found" about files we couldn't open
+        rows = [r._replace(status=UNKNOWN, details=r.details + ["Some files couldn't be opened"]) if r.status == MISSING else r for r in rows]
+    return folder, rows + check_history(root, folder.nested_git)
+
+
+def printable(text):
+    """Hide emails, and characters that could change the screen."""
+    text = re.sub(r"[^\s@/(),:]{1,64}@[^\s@/(),:]{1,200}", "[hidden]", text)
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def report(folder, rows):
+    print(f"Looked at {plural(len(folder.files), 'file')} and opened {len(folder.texts):,}. Nothing was changed or sent anywhere.")
+    for number, row in enumerate(rows, 1):
+        print(f"\n{number}. {row.title}: {row.status.upper()}")
+        for note in row.details:
+            print(f"   - {printable(note)}")
+        print(f"   Ask: {row.question}")
+    totals = Counter(r.status for r in rows)
+    print(f"\n{totals[FOUND]} found, {totals[MISSING]} not found, {totals[UNKNOWN]} couldn't check. This is a list of questions, not a score.")
+    if folder.skipped:
+        print("Not opened: " + ", ".join(f"{printable(k)} ({n})" for k, n in sorted(folder.skipped.items())))
+    if folder.unreadable:
+        print(f"Couldn't open: {printable(some(folder.unreadable))}")
+    print("'Found' isn't always good, and 'not found' isn't always bad. Ask before you judge.")
+    print("This can't see who owns your accounts, the live system, backups, bugs, or work that was never saved to git.")
+    print("It doesn't check security. For that, see github.com/slashdevhq/ai-built-app-security-audit")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Read-only look at a software project you are taking over.")
+    parser.add_argument("folder", help="the top folder of the project")
+    args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    if not Path(args.folder).is_dir():
+        print("That folder doesn't exist.", file=sys.stderr)
+        return 2
+    folder, rows = audit(args.folder)
+    if not folder.files and not folder.unreadable:
+        print("That folder has no files in it.", file=sys.stderr)
+        return 2
+    report(folder, rows)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
