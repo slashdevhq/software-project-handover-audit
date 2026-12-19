@@ -23,7 +23,7 @@ Looked at 16 files and opened 14. Nothing was changed or sent anywhere.
    Ask: Do the tests pass today, and what do they leave out?
 
 6. Automated build that runs the tests: NOT FOUND
-   - .github/workflows/build.yml: there's an automated build, but nothing in it mentions tests
+   - .github/workflows/build.yml: there's an automated build, but it only has steps like install, build and lint
    Ask: What has to pass before a change goes live, and who can skip it?
 
 7. Database migrations (the steps that build the database): FOUND

@@ -36,7 +36,7 @@ If you own the accounts, a new team can work out the rest. Work from the top, be
 
 - **Domain:** look yours up at [lookup.icann.org](https://lookup.icann.org/) to see the registrar. If you've lost control of it, contact the registrar quickly. ICANN, which coordinates domain names, [can't transfer or return a domain to anyone](https://www.icann.org/resources/pages/lost-domain-names).
 - **GitHub:** [at least two people should be owners](https://docs.github.com/en/organizations/managing-peoples-access-to-your-organization-with-roles/maintaining-ownership-continuity-for-your-organization) of your organization. A repository can be [transferred](https://docs.github.com/en/repositories/creating-and-managing-repositories/transferring-a-repository) with its issues and history. The old owner stays on as a collaborator, and secrets and deploy keys stay too, so review those afterwards.
-- **Apple App Store:** the old Account Holder [starts the transfer and yours accepts it](https://developer.apple.com/help/app-store-connect/transfer-an-app/overview-of-app-transfer/). The app keeps its ratings and reviews. Not every app qualifies.
+- **Apple App Store:** the old Account Holder [starts the transfer and yours accepts it](https://developer.apple.com/help/app-store-connect/transfer-an-app/overview-of-app-transfer/). The app keeps its ratings and reviews, but [not every app qualifies](https://developer.apple.com/help/app-store-connect/transfer-an-app/app-transfer-criteria/). Before the transfer, TestFlight testing must be turned off and Xcode Cloud data removed. Apps with auto-renewing subscriptions need an app-specific shared secret, passed to the new owner.
 - **Google Play:** [users, ratings and reviews move with the app](https://support.google.com/googleplay/android-developer/answer/6230247), but earnings, payout and bulk export reports don't. Download those first.
 - **Amazon Web Services:** the main login (the root user) should use [a group email address your business manages](https://docs.aws.amazon.com/IAM/latest/UserGuide/root-user-best-practices.html), so that it doesn't leave with one person.
 
@@ -73,7 +73,7 @@ It looks at:
 - It never prints the names or emails of people who wrote the code, or the names of branches. Email addresses in file names are hidden.
 - It runs git only to read, with hooks, pagers and outside programs switched off. It won't open a git folder that points to another place on your computer. A fresh `git clone` fixes that.
 
-**The report can still be sensitive.** It shows file names, setting names, services and one line from a build file, so share it with care. If a file is named after a person, that name will show.
+**The report can still be sensitive.** It shows file names, setting names and services, so share it with care. If a file is named after a person, that name will show.
 
 ### What it prints
 
@@ -86,7 +86,7 @@ This is part of the [real output](assets/sample-output.txt) for our made-up [sam
    Ask: Do the tests pass today, and what do they leave out?
 
 6. Automated build that runs the tests: NOT FOUND
-   - .github/workflows/build.yml: there's an automated build, but nothing in it mentions tests
+   - .github/workflows/build.yml: there's an automated build, but it only has steps like install, build and lint
    Ask: What has to pass before a change goes live, and who can skip it?
 
 8. Settings the app needs (names only): FOUND
@@ -110,7 +110,7 @@ This is part of the [real output](assets/sample-output.txt) for our made-up [sam
 
 **How we'd read it:** four things stand out.
 
-1. **There are tests, but nothing in the automated build mentions them** (5 and 6). If nobody runs them, a broken change could reach customers.
+1. **There are tests, but the automated build only has steps like install, build and lint** (5 and 6). If nobody runs them, a broken change could reach customers.
 2. **Three settings are used in the code and missing from the example file** (8). Ask for those before you try to start it.
 3. **One person made 4 of the 6 recent changes, and 10 of the 13 changed files were changed only by them** (13). Book time with that person first.
 4. **An old backup was removed, but it's still in the history** (16). Everyone with a copy of the code has it. Ask if it held customer data.
@@ -121,7 +121,9 @@ This is part of the [real output](assets/sample-output.txt) for our made-up [sam
 - **Not found:** it isn't there, or it's done in a way the tool doesn't know. Ask before you assume.
 - **Couldn't check:** something got in the way, such as a missing history or a build that calls a script. The report says what, and what to ask.
 
-**There's no score, on purpose.** A number would hide the questions that matter, and a count of changes says nothing about how good someone's work is.
+**What it can't see:** who owns your accounts, the live system, backups, bugs, or work that was never saved to git.
+
+**There's no score, on purpose.** A number would hide the questions that matter.
 
 ---
 
@@ -142,8 +144,6 @@ There's also a middle road: keep the old system running, and replace one part at
 | Nobody can get the source code back | **Rebuild** | There's nothing to fix. Save the data first |
 | It's a prototype with few users and little data | **Either one** | A rebuild costs the least now |
 | The business has changed, and the product solves the wrong problem | **Rebuild, smaller** | Fixing it wouldn't help your customers |
-
-**This is our judgment, not a standard.**
 
 **Before you agree to a rebuild, ask for these three things:**
 
@@ -206,7 +206,10 @@ Access can take a day if everyone helps, and much longer if a registrar or app s
 Check your hosting account, because the server may hold a copy. Save the database and files before you change anything.
 
 **Do we own the code we paid for?**
-Not always. It depends on your contract and your country's law, so read the contract and ask a lawyer. Having a copy of the code and owning it aren't the same thing.
+Not always. It depends on your contract and your country's law, so read the contract and ask a lawyer.
+
+**Can the tool tell us if the code is good?**
+No. Someone with experience still needs to read the code and run it.
 
 **Is it OK to run this on someone else's project?**
 Only if it's yours or you have permission to review it.
@@ -216,11 +219,11 @@ Only if it's yours or you have permission to review it.
 ## How we wrote and tested this
 
 - **Sources:** we opened the official pages linked above on December 19, 2026. The order of the steps, the fix-or-rebuild table, the warning signs and the templates are our own judgment.
-- **Tests:** 78 automated tests cover the output above, odd and slow files, broken dates, git folders that point to another project, and 199 build commands. One test puts a harmless marker program in git settings, hooks and file filters, and checks that none of them run. Run them with `python3 -m unittest discover tests`.
-- **Public projects:** we ran it on 12 open-source projects, including Django, Flask, Express and Laravel's starter project. It found the test command in four builds and showed the right line each time. For seven it said "couldn't check", and one has no build file in a place it knows. We didn't see a wrong "found" or "not found" in the build results. It also listed made-up setting names from Flask's own tests, so expect some extra items.
-- **The build check is careful, so it often says "couldn't check".** It says "found" only for a short list of plain commands, such as `npm test` or `pytest`, alone on a line. It says "not found" only when there's no build file, or when nothing in it mentions tests, uses a variable, or calls a script or ready-made step. It takes usual names like `npm run build` at their word.
-- **What it misses:** tools and services it doesn't know, settings written in small letters, and setup notes that aren't in English. It doesn't read package lists for Java, Android and .NET, or the rest of a line after 2,000 characters. Work merged with "squash" can look unmerged. Someone who used two different names and emails counts as two people.
-- **Not tested:** we ran the tests on a Mac with Python 3.10, 3.12 and 3.14, and not on Windows or Linux. We read the official pages about transfers, but haven't walked through one for this guide.
+- **Tests:** 82 automated tests cover the output above, odd and slow files, broken dates, git folders that point to another project, and 199 build commands. One puts a harmless marker program in git settings, hooks and file filters, and checks that none run. Run them with `python3 -m unittest discover tests`.
+- **Public projects:** we ran it on 12 open-source projects, including Django, Flask, Express and Laravel's starter project. It found the test command in four builds and showed the right line each time. For seven it said "couldn't check", and one has no build file in a place it knows. It also listed made-up settings from Flask's own tests.
+- **The build check is careful, so it often says "couldn't check".** It says "found" only for a short list of plain commands, such as `npm test` or `pytest`, alone on a line. It says "not found" only when there's no build file, or when every step is on a short list, such as install, build, lint and deploy. It takes a name like `npm run build` at its word.
+- **What it misses:** tools and services it doesn't know, settings written in small letters, and setup notes that aren't in English. It doesn't read package lists for Java, Android and .NET, or the rest of a line after 2,000 characters. Work merged with "squash" can look unmerged.
+- **Not tested:** we ran the tests on a Mac with Python 3.10, 3.12 and 3.14, and not on Windows or Linux. We haven't walked through a domain or app transfer for this guide.
 
 **Found a mistake?** [Tell us](CONTRIBUTING.md).
 

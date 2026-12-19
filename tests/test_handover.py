@@ -110,20 +110,20 @@ class AutomatedBuild(unittest.TestCase):
         self.check("found", [f"steps:\n  - run: |\n      npm ci\n\n      {c}  # x; y\n" for c in commands])
         self.check("found", ["steps:\n  - run: 'npm test'\n", "steps:\n  - \"run\": npm test\n", "steps:\n  - run: |-\n      npm test", "steps:\n  - run: &a |2\n      npm test"])
 
-    def test_the_line_is_shown_and_nothing_else(self):
-        folder = new_folder({self.FILE: "name: private words\non: push\njobs:\n  a:\n    steps:\n      - run: npm test -- k3y9f8a7b6c5d4e3f2a1 # more private words\n"})
+    def test_only_the_known_command_is_shown(self):
+        folder = new_folder({self.FILE: "name: private words\non: push\njobs:\n  a:\n    steps:\n      - run: npm test hunter2 -- k3y9f8a7 # more private words\n"})
         details = row(folder, AUTOMATED).details
-        self.assertEqual(details[0], f"{self.FILE}, line 6: - run: npm test -- [hidden]")
-        self.assertNotIn("private", str(details))
-        long = row(new_folder({self.FILE: "- run: npm test " + "word/" * 200}), AUTOMATED)
-        self.assertEqual(long.status, "found")
-        self.assertLess(len(long.details[0]), 140)
+        self.assertEqual(details, [f"{self.FILE}, line 6: npm test", "We can't see if it's switched on or passing"])
+        for command in ("python -m pytest -v secret/place", "go test -v ./secret", "./gradlew test secret"):
+            shown = row(new_folder({self.FILE: f"- run: {command}\n"}), AUTOMATED)
+            self.assertEqual(shown.status, "found")
+            self.assertNotIn("secret", str(shown.details))
         unsure = row(new_folder({self.FILE: "- run: npm test --token=private\n"}), AUTOMATED)
         self.assertEqual(unsure.details, [f"{self.FILE}, line 1: mentions tests or a test tool, but not as a plain command we know"])
 
     def test_line_numbers_after_a_long_comment(self):
         result = row(new_folder({"Jenkinsfile": "/* a\n b\n c */\nsh 'npm test'\n"}), AUTOMATED)
-        self.assertEqual(result.details[0], "Jenkinsfile, line 4: sh 'npm test'")
+        self.assertEqual(result.details[0], "Jenkinsfile, line 4: npm test")
 
     def test_comments_never_count(self):
         self.check("not found", [
@@ -159,10 +159,36 @@ class AutomatedBuild(unittest.TestCase):
         self.check("couldn't check", ["@Library('x') _\nstandardPipeline()", "standardPipeline()", "sh \"${cmd}\"", "sh '''\nnpm test\n'''", "sh './ci'", "load 'a.groovy'"], "Jenkinsfile")
         self.check("couldn't check", ["language: node_js\n"], ".travis.yml")
 
-    def test_builds_that_never_mention_tests(self):
-        self.check("not found", ["name: Build\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
-                                 "      - uses: shivammathur/setup-php@v2\n        with:\n          key: ${{ runner.os }}\n" + f"      - run: {c}\n"
-                                 for c in ["npm ci", "npm run build", "npm run lint", "yarn install --frozen-lockfile", "composer install", "npx tsc"]])
+    def test_anything_unknown_is_never_called_missing(self):
+        for c in ["npm t", "npm --prefix web run ci", "npm --silent run ci", "poetry run ci", "uv run ci", "mix check", "cargo xtask ci", "bundle exec ci", "yarn --silent ci",
+                  "npm ci && npm run ci", "npm run build; ci", "npm run build -- ci", "npm run build $X", "echo $(ci)", "some-new-tool", "ci"]:
+            self.check("couldn't check", [f"steps:\n  - run: {c}\n", f"steps:\n  - run: |\n      npm ci\n      {c}\n", f"a:\n  script:\n    - npm ci\n    - {c}\n"])
+            self.check("couldn't check", [f"sh 'npm ci'\nsh '{c}'\n"], "Jenkinsfile")
+        self.check("couldn't check", ["buildPlugin(useContainerAgent: true)", "standardPipeline { }", "standardPipeline {\n}", "standardPipeline { sh 'npm ci' }",
+                                      "pipeline { agent any\n stages { stage('a') { steps { ourChecks() } } } }"], "Jenkinsfile")
+        self.check("couldn't check", ["pipelines:\n  default:\n    - import: shared:main:ours\n", "pipelines:\n  default:\n    import: shared:main:ours\n"], "bitbucket-pipelines.yml")
+        self.check("couldn't check", [f"jobs:\n  a:\n    steps:\n      - persist_to_workspace:\n          paths:\n            - x\n      - {step}\n" for step in (
+            "our_checks", "our_checks:\n          app: web", "install:\n          app: web", "our/checks")], ".circleci/config.yml")
+        self.check("couldn't check", [f"steps:\n  - uses: {a}\n  - run: npm ci\n" for a in ("someone/setup-x@v1", "actions/github-script@v7", "./x", "'someone/x@v1'")])
+        self.check("couldn't check", ["steps: [{run: npm run ci}]\n", "other: |\n  npm run ci\n", "<<: *x\n", "steps:\n  - run: npm ci\n    shell: ./ci {0}\n"])
+        self.check("couldn't check", ["steps:\n- name: our/image\n"], "cloudbuild.yaml")
+
+    def test_a_setting_named_script_is_not_a_command(self):
+        for group in ("env", "variables", "environment", "with", "inputs"):
+            for key in ("command", "script"):
+                self.check("couldn't check", [f"a:\n  {group}:\n    {key}: npm test\n", f"a:\n  {group}:\n    X: y\n    {key}: |\n      npm test\n",
+                                              f"a:\n  {group}:\n    {key}:\n      - npm test\n"])
+        self.check("couldn't check", ["strategy:\n  matrix:\n    script: npm test\n", "strategy:\n  matrix:\n    include:\n      - script: npm test\n",
+                                      "strategy:\n  matrix:\n    command:\n      - npm test\n"])
+        self.check("found", ["steps:\n  - env:\n      script: x\n    run: npm test\n"])
+
+    def test_builds_with_only_harmless_steps(self):
+        self.check("not found", ["---\nname: Build\non:\n  push:\n    branches:\n      - main\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+                                 "      - uses: actions/setup-node@v4\n        with:\n          key: ${{ runner.os }}\n" + f"      - run: {c}\n"
+                                 for c in ["npm ci", "npm run build", "npm run lint", "yarn install --frozen-lockfile", "composer install", "npx tsc", "cd web && npm ci", "npm run deploy",
+                                           "pip install -r requirements.txt", "echo 'done'", "'go build ./...'"]])
+        self.check("not found", ["pipeline {\n  agent any\n  stages {\n    stage('Build') {\n      steps {\n        checkout scm\n        sh 'npm ci'\n      }\n    }\n  }\n}\n"],
+                   "Jenkinsfile")
         self.assertEqual(status({"a.py": "x = 1\n"}, AUTOMATED), "not found")
         self.assertEqual(status({"sub/" + self.FILE: "- run: npm test"}, AUTOMATED), "not found")
 
@@ -417,11 +443,26 @@ class OddFolders(unittest.TestCase):
         found = handover.read_folder(folder)
         self.assertLessEqual(max(len(line) for rel in ("a.js", ".env.example") for line in found.texts[rel].split("\n")), handover.LONG_LINE)
         _, out, _ = run(folder)
-        self.assertIn("the rest of lines over 2,000 characters (2)", out)
+        self.assertIn("the rest of code lines over 2,000 characters (2)", out)
         self.assertIn("FIRST_ONE", out)
         self.assertNotIn("SECOND_ONE", out)
         self.assertIn("NEXT_ONE", out)  # the quote still closes
         self.assertIn("Stripe (payments): package.json", out)
+
+    def test_a_cut_never_leaves_half_a_name(self):
+        for gap in (" ", ";"):
+            for end in range(5):
+                line = "x" * (handover.LONG_LINE - 25 + end) + gap + "process.env.STRIPE_SECRET_KEY" + gap + "y" * 50
+                folder = new_folder({"a.js": line})
+                self.assertNotIn("STRIPE", run(folder)[1])
+                for title in ("Settings", "Outside services"):
+                    result = row(folder, title)
+                    self.assertEqual(result.status, "couldn't check")
+                    self.assertIn("The end of 1 very long line of code wasn't read", result.details)
+        self.assertIn("KEPT_NAME", run(new_folder({"a.js": "process.env.KEPT_NAME;" + "y" * 3000}))[1])
+        one_word = new_folder({"a.js": "process.env.STRIPE_SECRET_KEY+" * 100})
+        self.assertNotIn("STRIPE", run(one_word)[1])
+        self.assertEqual(status({"README.md": "word " * 1000, "a.js": "x"}, "Settings"), "not found")  # only code matters here
 
     def test_a_folder_we_cannot_open_is_not_called_empty(self):
         folder = new_folder({"a.py": "x = 1\n", "tests/test_a.py": "def test_a(): pass\n"})
@@ -575,6 +616,16 @@ class History(unittest.TestCase):
             self.assertEqual(old.details, ["1 of 3 code files, oldest first: b.py", "We can't tell for 1 file, because of broken dates"])
             self.assertIn("1 of 2 branches", row(folder, "Branches").details[0])
             self.assertIn("old.sql", str(row(folder, "Files over").details))
+
+    def test_files_in_a_change_with_a_broken_date_are_not_called_old(self):
+        folder = new_folder({"a.py": "x = 1\n", "b.py": "y = 1\n"}, history=True)
+        save(folder, A, 1000, ["a.py", "b.py"])
+        self.assertIn("2 of 2 code files", row(folder, "Code with no change").details[0])
+        write(folder, {"b.py": "y = 2\n"})
+        save(folder, A, 900, ["b.py"])
+        self.break_the_date(folder, "HEAD")
+        save(folder, A, 5)
+        self.assertEqual(row(folder, "Code with no change").details, ["1 of 2 code files, oldest first: a.py", "We can't tell for 1 file, because of broken dates"])
 
     def test_only_broken_dates(self):
         folder = self.project()

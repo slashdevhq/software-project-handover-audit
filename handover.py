@@ -32,6 +32,7 @@ OLD_BRANCH = YEAR // 2       # the same for branches that were never merged
 LARGE = 5_000_000            # bytes. Files in git above this are listed
 MAX_READ = 2_000_000         # bytes. Bigger files are counted as "not opened"
 LONG_LINE = 2_000            # characters. The rest of a longer line isn't read, so no file can make a pattern run for minutes
+CUT_CODE = f"the rest of code lines over {LONG_LINE:,} characters"
 GIT_SECONDS = 120            # give up on one git command after this
 
 LANGUAGES = {
@@ -93,6 +94,16 @@ def read_text(path):
     return data.decode("utf-16" if utf16 else "utf-8-sig", errors="replace").replace("\r\n", "\n")
 
 
+def cut_short(line):
+    """Cuts a very long line between words, so half a name is never shown. Keeps a last quote, because it may close a value."""
+    start = line[:max(line.rfind(" ", 0, LONG_LINE), line.rfind(";", 0, LONG_LINE), 0)]
+    return start + (line[-1] if start and line[-1] in "'\"" else "")
+
+
+def cut_code(f):
+    return [f"The end of {plural(n, 'very long line')} of code wasn't read" for key, n in f.skipped.items() if key == CUT_CODE]
+
+
 def read_folder(root):
     files, texts, skipped, unreadable, nested = [], {}, Counter(), [], 0
 
@@ -124,10 +135,10 @@ def read_folder(root):
                         skipped[f"text files over {MAX_READ // 1_000_000} MB"] += 1
                     else:
                         lines = text.split("\n")
-                        long = 0 if name.lower().endswith(".json") else sum(len(line) > LONG_LINE for line in lines)  # JSON isn't read with patterns
-                        if long:  # keep the last character, because it may close a quote
-                            text = "\n".join(line[:LONG_LINE - 1] + line[-1] if len(line) > LONG_LINE else line for line in lines)
-                            skipped[f"the rest of lines over {LONG_LINE:,} characters"] += long
+                        long = 0 if name.lower().endswith(".json") or is_ci(rel(path)) else sum(len(line) > LONG_LINE for line in lines)
+                        if long:
+                            text = "\n".join(line if len(line) <= LONG_LINE else cut_short(line) for line in lines)
+                            skipped[CUT_CODE if is_code(name) or EXAMPLE_ENV.search(name.lower()) else CUT_CODE.replace("code", "other")] += long
                         texts[rel(path)] = text
             except OSError:
                 unreadable.append(rel(path))
@@ -306,26 +317,36 @@ def is_ci(rel):
                           r"bitbucket-pipelines|buildspec|cloudbuild|codemagic)\.ya?ml$|^jenkinsfile$", rel))
 
 
-# "Found" needs one of these plain commands alone on its line. Anything harder is "couldn't check"
+# "Found" needs one of these plain commands alone on its line
 PLAIN = re.compile(
-    r"(?:npm (?:run )?test|(?:yarn|pnpm)(?: run)? test|(?:python3? -m )?pytest(?: -v+)?|(?:php )?artisan test|(?:\./)?vendor/bin/(?:phpunit|pest)|go test(?: -v)?"
+    r"(npm (?:run )?test|(?:yarn|pnpm)(?: run)? test|(?:python3? -m )?pytest|(?:php )?artisan test|(?:\./)?vendor/bin/(?:phpunit|pest)|go test"
     r"|cargo test|dotnet test|(?:mvn|\./mvnw)(?: -B)?(?: clean)? test|(?:gradle|\./gradlew)(?: clean)? test|(?:bundle exec )?rspec|flutter test)"
+    r"(?:(?<=pytest) -v+|(?<=go test) -v)?"
     r"(?: (?:--|--coverage|--ci|--silent|--verbose|--parallel|-race|-cover|-q|--no-daemon|--no-restore|--no-build|--workspace|--all-features|--release|[\w.][\w./-]*))*")
-COMMAND_KEYS = set("run script before_script after_script command commands bash pwsh powershell".split())
-MENTIONS = re.compile(r"(?i)(?<!la)test|rspec|(?<![a-z])specs?(?![a-z])|e2e|jest|mocha|jasmine|karma|cypress|playwright|[pjnx]unit|coverage|behat|codecept|cucumber"
-                      r"|ginkgo|gradle|maven|\b(?:ava|pest|tox|nox|mvnw?|sbt)\b")
+# "Not found" needs every command to be one of these. We take a name like "build" at its word. Anything else is "couldn't check"
+HARMLESS = re.compile(
+    r"(?:(?:(?:npm|bun|pnpm|yarn|composer) run|yarn|pnpm) (?:build|lint|format|typecheck|type-check|start|dev|deploy)|(?:npx )?(?:tsc|eslint|prettier --check|vite build|next build)"
+    r"|(?:npx )?(?:vercel|netlify|firebase) deploy|go (?:build|vet)|cargo (?:build|clippy|fmt)|dotnet (?:restore|build|publish)|flutter (?:pub get|analyze|build \w+))"
+    r"(?: (?:--release|--ci|--prod|--if-present|\.|\./\.\.\.))*"
+    r"|(?:npm (?:ci|i|install)|(?:pnpm|bun) (?:i|install)|composer install|bundle install|(?:python3? -m )?pip3? install|poetry install|uv sync"
+    r"|(?:sudo )?apt(?:-get)? (?:update|install)|git (?:fetch|checkout|pull)|cd|ls|mkdir|cp|mv|rm|chmod|set)(?: [\w./:@=,-]+)*|yarn(?: install)?(?: --(?:frozen-lockfile|immutable|prod|production))?"
+    r"|echo(?: [^$`|;&<>()\\]*)?|checkout(?: scm)?|['\"]?\d[\d.x]*['\"]?")
+COMMAND_KEYS = set("run script scripts before_script after_script command commands bash pwsh powershell install before_install after_success before_deploy after_deploy".split())
+# Keys whose lists hold names, not commands
+DATA_KEYS = set("on branches branches-ignore tags tags-ignore paths paths-ignore types needs stages only except os runs-on node_js node node-version python-version "
+                "trigger pr policy files".split())
+TEXT_KEYS = set("path key restore-keys description name if".split())  # the same for text over several lines
+# Keys that can start a step. In CircleCI, another name here is a command of the project's own
+STEP_KEYS = set("run script bash pwsh powershell name uses id if with env image step stage job key cron checkout save_cache restore_cache persist_to_workspace "
+                "attach_workspace store_artifacts".split())
+VALUES = set("env environment variables matrix with inputs outputs parameters".split())  # a "script" in here is a setting or an input
+MENTIONS = re.compile(r"(?i)(?<!la)test|(?<![a-z])specs?(?![a-z])|rspec|e2e|jest|mocha|cypress|playwright|[pjnx]unit|coverage")
 ELSEWHERE = re.compile(
-    r"\buses['\"]?[ \t]*:[ \t]*['\"]?(?!actions/|[\w.-]+/setup-)[\w.]|!reference|^[ \t]+trigger:|@Library|\blibrary\b|\bload\b|\bbuild job\b|^[ \t]*\w+\(\)"
-    r"|^[ \t-]*(?:include|template|extends|orbs|pipe|task|args|arguments)[ \t]*:")
-VARIABLE = re.compile(r"\$|%\w+%|^[ \t-]*\*|:[ \t]*\*")
-SCRIPT = re.compile(
-    r"(?:^|[\s\"'(;&|=])\.{1,2}/\w|(?:^[ \t]*(?:-[ \t]+)*(?:\w+:[ \t]+)?|[\"'(;&|][ \t]*)[\w.-]+/[\w.-]|\.(?:sh|bash|ps1|bat|cmd|py|js|mjs|ts|rb|php|pl)(?![\w.])"
-    r"|\b(?:make|just|task|rake|fastlane|turbo|nx|lerna|invoke|ant|docker|docker-compose|bazel|hatch|poe|pre-commit)\b"
-    r"|\b(?:bash|sh|zsh|source|deno|node|python[\d.]*|ruby|php)[ \t]+[^-\s'\"]"
-    r"|\b(?:(?:npm|bun)[ \t]+run(?:-script)?|(?:pnpm|yarn|composer)(?:[ \t]+run(?:-script)?)?)[ \t]+(?!run\b|(?:i|install|add|build|lint|format|typecheck"
-    r"|start|dev|--frozen-lockfile|--immutable)(?![\w:-]))[\w-]")
+    r"\buses['\"]?[ \t]*:[ \t]*['\"]?(?!actions/(?:checkout|setup-\w+|cache|upload-artifact|download-artifact)(?:@|$))\S|!reference|^[ \t]+trigger:"
+    r"|^[ \t-]*['\"]?(?:include|import|template|extends|orbs|pipe|task|args|arguments|entrypoint|buildspec)['\"]?[ \t]*:|^[ \t-]*shell[ \t]*:.*[./{]")
 GROOVY = re.compile(r"""('{3}(?:.*?'{3}|.*)|"{3}(?:.*?"{3}|.*)|'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?)|//[^\n]*|/\*(?:.*?\*/|.*)""", re.S)
-JENKINS = re.compile(r"""[ \t]*(?:\w+[ \t]*\{[ \t]*)*(?:sh|bat)[ \t(]+(?:script:[ \t]*)?(['"])([^'"]+)\1[ \t)}]*""")
+FRAME = r"[ \t]*(?:(?:pipeline|agent|any|stages|steps|node|stage[ \t]*\(['\"][^'\"]*['\"]\)|[{}])[ \t]*)*"
+JENKINS = re.compile(FRAME + r"(?:(?:sh|bat)[ \t(]+(?:script:[ \t]*)?(['\"])([^'\"]+)\1[ \t)}]*)?")
 
 
 def without_comment(line):
@@ -336,31 +357,41 @@ def without_comment(line):
 def jenkins_lines(text):
     text, inside = GROOVY.sub(lambda m: m.group(1) or "\n" * m.group().count("\n"), text), False
     for number, line in enumerate(text.split("\n"), 1):
-        alone = None if inside else JENKINS.fullmatch(line)
+        known = None if inside else JENKINS.fullmatch(line)
         inside ^= (line.count("'''") + line.count('"""')) % 2 == 1
-        yield number, without_comment(line), True, alone and alone.group(2)
+        yield number, line, known.group(2) if known else line.strip(), bool(known)
 
 
 def yaml_lines(text):
-    """Line number, the line, whether it may be a command, and the command if it stands alone. This isn't a full YAML reader: when unsure, it isn't alone."""
-    lines = [(n, line, len(line) - len(line.lstrip())) for n, line in enumerate(map(without_comment, text.split("\n")), 1) if line]
-    block = listed = None  # how far in the key of this "key: |" block, or of this list of commands, starts
+    """Line number, the line, what may be a command in it, and whether that stands alone. This isn't a full YAML reader: when unsure, it isn't alone."""
+    lines = [(n, line, len(line) - len(line.lstrip())) for n, line in enumerate(map(without_comment, text.split("\n")), 1) if line.strip("-")]
+    block = listed = values = data = None  # how far in the key of this "key: |" block, list of commands, group of settings or list of names starts
     command = alone = False
     for (number, line, indent), (_, _, after) in zip(lines, lines[1:] + [(0, "", 0)]):
         if block is not None and indent > block:
-            yield number, line, command, line.strip() if command and alone else None
+            yield number, line, line.strip() if command else None, alone
             # After these, the next lines may be text, not commands
             alone = alone and not (re.search(r"<<|<#|\\$", line) or line.count("'") % 2 or line.count('"') % 2)
             continue
         dashes, key, value = re.match(r"[ \t]*((?:-[ \t]+)*)(?:['\"]?([\w.-]+)['\"]?[ \t]*:(?=[ \t]|$))?[ \t]*(.*)", line).groups()
         column, in_list = indent + len(dashes) if key else indent, dashes and not key and listed is not None and indent >= listed
-        command, alone = key in COMMAND_KEYS or value.startswith("&") or not key, key in COMMAND_KEYS or in_list
+        if values is not None and column <= values:
+            values = None
+        a_name = dashes and not key and data is not None and indent >= data
+        command = (key in COMMAND_KEYS or value.startswith("&") or not key and not a_name
+                   or value[:1] in ("{", "[") and key not in DATA_KEYS)
+        alone = (key in COMMAND_KEYS or in_list) and values is None
+        if dashes and key and key not in STEP_KEYS:
+            yield number, line, line.strip(), False
         block = column if re.fullmatch(r"(?:&\S+[ \t]+)?[|>][-+\d]*", value) else None
         if block is None:
-            yield number, line, command, value if alone and after <= column else None
-        elif ">" in value:  # these lines become one long command
-            alone = False
+            yield number, line, value if command else None, alone and after <= column
+        else:
+            command, alone = key not in DATA_KEYS | TEXT_KEYS, alone and "|" in value  # after ">", the lines become one long command
         listed = column if key in COMMAND_KEYS and not value else listed if in_list else None
+        data = column if key in DATA_KEYS and not value else data if a_name else None
+        if key in VALUES and values is None:
+            values = column
 
 
 def check_automation(f):
@@ -371,20 +402,19 @@ def check_automation(f):
     unsure = []
     for rel in builds:
         text, why = f.texts[rel], []  # what we can't judge, with the most useful reason first
-        if any(len(line) >= LONG_LINE for line in text.split("\n")):
-            why.append((2, 0, "has a very long line that we didn't read"))
-        if base(rel).lower() == ".travis.yml" and not re.search(r"(?m)^[ \t]*script[ \t]*:", text):
-            why.append((2, 0, "leaves the test command to Travis, which picks one itself"))
+        if any(len(line) > LONG_LINE for line in text.split("\n")):
+            text, why = "", [(2, 0, "has a very long line, so we didn't read it")]
+        elif base(rel).lower().startswith("cloudbuild") or base(rel).lower() == ".travis.yml" and not re.search(r"(?m)^[ \t]*script[ \t]*:", text):
+            why.append((2, 0, "leaves what it runs to a ready-made step"))
         for number, line, command, alone in (yaml_lines if rel.lower().endswith("ml") else jenkins_lines)(text):
-            if alone and PLAIN.fullmatch(alone.strip("'\"")):
-                # A long word with a number in it could be a password or a key
-                shown = re.sub(r"[\w+=-]{16,}", lambda m: "[hidden]" if re.search(r"\d", m.group()) else m.group(), line.strip())
-                return Row(title, FOUND, [f"{rel}, line {number}: {shown[:100]}", "We can't see if it's switched on or passing"], question)
+            command = command and command.strip("'\"")
+            known = alone and command and PLAIN.fullmatch(command)
+            if known:
+                return Row(title, FOUND, [f"{rel}, line {number}: {known.group(1)}", "We can't see if it's switched on or passing"], question)
             for rank, hit, reason in (
                     (0 if command else 1, MENTIONS.search(line), "mentions tests or a test tool, but not as a plain command we know"),
                     (2, ELSEWHERE.search(line), "uses a ready-made step or a shared file we didn't follow"),
-                    (3, command and SCRIPT.search(line), "runs a script or tool we didn't follow"),
-                    (4, command and VARIABLE.search(line), "uses a variable in a command")):
+                    (3, command and not all(HARMLESS.fullmatch(part) for part in command.split(" && ")), "has a command or step we don't know")):
                 if hit:
                     why.append((rank, number, reason))
         if why:
@@ -393,7 +423,7 @@ def check_automation(f):
         notes = [rel + (f", line {number}" if number else "") + f": {reason}" for _, number, reason, rel in sorted(unsure)]
         return Row(title, UNKNOWN, notes[:3] + ([f"{plural(len(notes) - 3, 'more build file')} that we couldn't judge"] if notes[3:] else []),
                    "Does the automated build run the tests? Please show us the latest run, and the line where they pass.")
-    return Row(title, MISSING, [f"{some(builds)}: there's an automated build, but nothing in it mentions tests"], question)
+    return Row(title, MISSING, [f"{some(builds)}: there's an automated build, but it only has steps like install, build and lint"], question)
 
 
 def check_migrations(f):
@@ -480,7 +510,9 @@ def check_settings(f):
         notes.append(f"Used in the code but not in an example file: {some(sorted(in_code - in_examples - hidden), 40)}")
     if hidden:
         notes.append(f"{plural(len(hidden), 'name')} not shown, because it could be a real key")
-    return Row(title, FOUND if notes else MISSING, notes or ["No settings we recognize in the code or an example file"], question)
+    missed = cut_code(f)
+    status = FOUND if notes else UNKNOWN if missed else MISSING
+    return Row(title, status, (notes or ["No settings we recognize in the code or an example file"]) + missed, question)
 
 
 # Service: package names, setting names, web addresses
@@ -533,7 +565,8 @@ def check_services(f):
             notes.append(f"{service}: {some(where, 2)}")
     unread = [rel for rel in f.files if OTHER_LISTS.search(rel)]
     missed = [f"Not read: {some(unread, 3)}. There may be more services in there"] if unread else []
-    status = FOUND if notes else UNKNOWN if unread else MISSING
+    missed += cut_code(f)
+    status = FOUND if notes else UNKNOWN if missed else MISSING
     return Row(title, status, (notes or [f"None of the {len(SERVICES)} services this tool knows"]) + missed, question)
 
 
