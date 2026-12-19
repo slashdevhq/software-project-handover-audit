@@ -1,6 +1,6 @@
 # Handover meeting questions
 
-Plan 60 to 90 minutes. Ask if you may record it. Send the `handover.py` report first, because its questions are more specific than these.
+Plan 60 to 90 minutes. Ask if you may record it. Send the questions from the `handover.py` report first, because they're more specific than these. **Read the report yourself before you send it.** It can contain sensitive names, such as files named after customers.
 
 **Start with this:** "We're here to learn how it works, not to judge it. What should we know that isn't written down?"
 

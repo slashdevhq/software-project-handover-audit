@@ -12,7 +12,7 @@ The goal of the first week is control, not new features. **Try not to change the
 
 ## Day 2: see what you have
 
-- [ ] Run `handover.py` and read the questions.
+- [ ] Run `handover.py` and read the questions. Check the report for sensitive names before you share it.
 - [ ] Write down how customers use the product, and which parts make money.
 - [ ] List what's broken today, from support messages and error alerts.
 - [ ] Book the [handover meeting](meeting-questions.md).

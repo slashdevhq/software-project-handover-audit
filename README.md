@@ -62,7 +62,7 @@ Use a full copy of the project made with `git clone`. A ZIP download has no hist
 |---|---|
 | Languages and size | Which skills you need |
 | Setup instructions | Whether someone new can start |
-| Lockfiles, the exact version of every package | Whether you can build the same thing twice |
+| Lockfiles, the exact version of each package | Whether you can build the same thing twice |
 | Tests, and an automated build that runs them | Whether you'd notice a mistake before customers do |
 | Database migrations | Whether the database can be rebuilt from the code |
 | Names of the settings the app needs | Which passwords and keys to ask for |
@@ -77,6 +77,7 @@ Use a full copy of the project made with `git clone`. A ZIP download has no hist
 - It never opens `.env` files, where live passwords are often kept. It reads setting names from the code and from example files such as `.env.example`, and throws the values away.
 - It never prints the names or emails of people who wrote the code, or the names of branches. Email addresses in file names are hidden.
 - It runs git only to read, with hooks, pagers and outside programs switched off.
+- It won't open a git folder that points somewhere else, because that could make the report describe another project on your computer. A few normal setups do this too. A fresh `git clone` fixes it.
 
 **The report can still be sensitive.** It shows file names, setting names and services, so share it only with people who should see them. If a file is named after a person, that name will show.
 
@@ -101,11 +102,11 @@ Looked at 16 files and opened 14. Nothing was changed or sent anywhere.
    - README.md: has a setup section with commands. We didn't try them
    Ask: Can someone new follow these steps on a clean computer and get it running? Please show us once.
 
-3. Lockfiles (the exact version of every package): FOUND
+3. Lockfiles (the exact version of each package): FOUND
    - web/package.json: package-lock.json
    Ask: Which exact versions run on the live system today?
 
-4. Lockfiles (the exact version of every package): NOT FOUND
+4. Lockfiles (the exact version of each package): NOT FOUND
    - reports/requirements.txt: 2 packages with no exact version
    Ask: Which exact versions run on the live system today?
 
@@ -114,7 +115,7 @@ Looked at 16 files and opened 14. Nothing was changed or sent anywhere.
    Ask: Do the tests pass today, and what do they leave out?
 
 6. Automated build that runs the tests: NOT FOUND
-   - .github/workflows/build.yml: there's an automated build, but no test command we recognize
+   - .github/workflows/build.yml: there's an automated build, but we didn't see a test command in it. Ask whether the tests run
    Ask: What has to pass before a change goes live, and who can skip it?
 
 7. Database migrations (the steps that build the database): FOUND
@@ -151,7 +152,7 @@ Looked at 16 files and opened 14. Nothing was changed or sent anywhere.
    - The busiest person made 4 of those 6 changes
    - 13 files changed. 10 of them were changed by the same one person and nobody else
    - 1 change by bots left out
-   - This counts changes, not effort or quality
+   - This counts changes, not effort or quality. Work that was squashed into one change is credited to one person
    Ask: Who else could fix this if the person who knows it best is away?
 
 14. Code with no change for 2 years: FOUND
@@ -177,7 +178,7 @@ It doesn't check security. For that, see github.com/slashdevhq/ai-built-app-secu
 
 **How we'd read it:** four things stand out.
 
-1. **There are tests, but the automated build doesn't run them** (5 and 6). A broken change could go live.
+1. **There are tests, but we didn't see a test command in the automated build** (5 and 6). Ask whether the tests run before a change goes live. If nobody runs them, a broken change could reach customers.
 2. **Three settings are used in the code and missing from the example file** (8). Ask for those before you try to start it.
 3. **One person made 4 of the 6 recent changes, and 10 of the 13 changed files were changed only by them** (13). Book time with that person first.
 4. **An old backup was removed, but it's still in the history** (16). Everyone with a copy of the code has it. Ask if it held customer data.
@@ -188,9 +189,9 @@ None of this says whether the product is good or bad. It tells you what to ask.
 
 - **Found:** the tool saw it. It doesn't know if it works.
 - **Not found:** it isn't there, or it's done in a way the tool doesn't know. Ask before you assume.
-- **Couldn't check:** something got in the way, such as a missing history or a locked folder.
+- **Couldn't check:** something got in the way, such as a missing history, a locked folder, or a build that calls scripts the tool doesn't follow.
 
-**There's no score, on purpose.** A number would hide the questions that matter, and a count of changes says nothing about how good someone's work is.
+**There's no score, on purpose.** A number would hide the questions that matter, and a count of changes says nothing about how good someone's work is. The count can also mislead: when work is squashed into one change, one person gets the credit for everybody's.
 
 ---
 
@@ -297,10 +298,12 @@ Only if it's yours or you have permission to review it.
 ## How we wrote and tested this
 
 - **Sources:** we opened the official pages linked above on December 19, 2026. The order of the steps, the fix-or-rebuild table, the warning signs and the templates are our own judgment.
-- **Tests:** 38 automated tests cover the output above, odd files, incomplete copies, and one person with two email addresses. One test puts a harmless marker program in git settings, hooks and file filters that could start a program, and checks that none of them run. Run them with `python3 -m unittest discover tests`. They leave small made-up projects in your computer's temporary files.
-- **Public projects:** we ran it on three open-source projects: Flask, Express and Laravel's starter project. It first said that two of them had no automated tests in their build, which was wrong. We fixed that and added both cases to the tests. It also listed made-up setting names from Flask's own tests, and services that Laravel supports but you may not use. We left those as they are, so expect some extra items.
-- **What it misses:** tools and services it doesn't know, settings written in small letters, comments at the end of a line, and setup notes that aren't in English. Work merged with "squash" can look unmerged. Someone who used two different names and emails counts as two people.
-- **Not tested:** we tested it on a Mac, and not on Windows or Linux. We haven't walked through the domain, GitHub or app store transfers for this guide. We read the official pages, so follow those when you do it.
+- **Tests:** 62 automated tests cover the output above, odd files, files made to be slow, incomplete copies, broken dates, git folders that point to another project, and one person with two email addresses. One test puts a harmless marker program in git settings, hooks and file filters that could start a program, and checks that none of them run. Run them with `python3 -m unittest discover tests`. They leave small made-up projects in your computer's temporary files.
+- **Public projects:** we ran it on 12 open-source projects, including Flask, Django, Express, Laravel's starter project and an Android app. We then read every command it took for a test run in their build files. Nine builds run tests, and it found all nine. Two call scripts it doesn't follow, so it says "couldn't check". One has no build file in a place it knows. Earlier versions got some of these wrong, and each mistake we found is now a test. It also listed made-up setting names from Flask's own tests, and services that Laravel supports but you may not use. We left those as they are, so expect some extra items.
+- **What it misses:** tools and services it doesn't know, settings written in small letters, comments at the end of a line, and setup notes that aren't in English. Work merged with "squash" can look unmerged. Someone who used two different names and emails counts as two people, and people who share an email count as one.
+- **The build check only reads the build file.** It knows common test commands, not all of them. It doesn't follow scripts, make targets or other build files, and it can't see tests that run inside a ready-made action, on a website or on someone's computer. So "not found" means we didn't see a test command, not that nothing is tested.
+- **Package lists for Java, Android and .NET aren't read,** so those say "couldn't check".
+- **Not tested:** we ran the tests on a Mac with Python 3.10, 3.12 and 3.14, and not on Windows or Linux. We haven't walked through the domain, GitHub or app store transfers for this guide. We read the official pages, so follow those when you do it.
 
 **Found a mistake?** [Tell us](CONTRIBUTING.md).
 

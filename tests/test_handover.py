@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 import re
+import socket
 import stat
 import sys
 import tempfile
@@ -85,6 +86,77 @@ class Sample(unittest.TestCase):
         self.assertNotIn("postgres://", self.out)
 
 
+AUTOMATED = "Automated build"
+
+
+def build_file(command):
+    return {".github/workflows/a.yml": f"on: push\njobs:\n  t:\n    steps:\n      - uses: actions/checkout@v4\n      - run: {command}\n"}
+
+
+class AutomatedBuild(unittest.TestCase):
+    def check(self, expected, commands):
+        for command in commands:
+            self.assertEqual(status(build_file(command), AUTOMATED), expected, command)
+
+    def test_commands_that_run_tests(self):
+        self.check("found", [
+            "npm test", "npm t", "npm run test-ci", "npm run test:unit", "npm ci && npm test", "npm -w web test", "npm --prefix web test", "npm test --prefix web",
+            "pnpm -r test", "pnpm --filter web test", "yarn workspace web test", "npx turbo run test", "npx nx run-many -t test", "npx ng test", "bun test", "deno test",
+            "npx playwright test", "npx cypress run", "npx jest --ci", "node --test", "CI=1 npx vitest run", '"npm test"',
+            "./vendor/bin/pest", "vendor/bin/sail test", "php vendor/bin/phpunit", "php artisan test", "composer test", "python -m pytest", "uv run tox run -e py",
+            "uv run --with pytest pytest", "hatch run test", "python manage.py test", "python -m unittest discover", "docker compose exec -T app pytest -q",
+            "./gradlew testDebugUnitTest", "./gradlew :app:connectedAndroidTest", "./gradlew check", "./gradlew build", "mvn -B verify", "./mvnw test",
+            "go test ./...", "gotestsum ./...", "cargo test", "flutter test", "dotnet test", "fastlane test", "bundle exec fastlane scan", "bin/rails test",
+            "bundle exec rspec", "make test", "xcodebuild -scheme App test", "npm run lint; npm test"])
+
+    def test_commands_that_do_not(self):
+        self.check("not found", [
+            "npm run build", "npm install test", "poetry install --with jest", "pip install pytest", "uv sync --group test", "echo npm test", "echo 'no pytest here'",
+            "npm run build # npm test", "./gradlew assembleAndroidTest", "./gradlew build -x test", "mvn package -DskipTests", "pytest --version", "cat tests/jest",
+            "node --check src/server.js", "docker build -t test .", "npm run build -- test", "pnpm --filter test build", "npm run lint",
+            "npm config set x y", "vendor/bin/pint", 'if [ "${{ github.ref }}" = "x" ]'])
+
+    def test_scripts_we_do_not_follow(self):
+        self.check("couldn't check", [
+            "./scripts/ci.sh", "bash ci/run.sh", "make", "make ci", "npm run ci", "npm run validate", "python runtests.py", "composer run quality", "just verify",
+            "${{ matrix.command }}", "bundle exec rake"])
+        text = "jobs:\n  t:\n    uses: ./.github/workflows/other.yml\n"
+        result = row(new_folder({".github/workflows/a.yml": text}), AUTOMATED)
+        self.assertEqual(result.status, "couldn't check")
+        self.assertIn("scripts we didn't follow", result.details[0])
+
+    def test_only_commands_count(self):
+        text = """jobs:
+  test:
+    name: npm test
+    steps:
+      - uses: actions/cache@v4
+        with:
+          key: jest-cache
+          path: node_modules/jest
+      - name: Run pytest
+        run: npm run build
+      # - run: npm test
+      - run: |
+          # npm test
+          npm run build
+        env:
+          CHECK: npm test
+"""
+        self.assertEqual(status({".github/workflows/a.yml": text}, AUTOMATED), "not found")
+        self.assertEqual(status({".github/workflows/a.yml": text.replace("          npm run build\n", "          npm run build\n\n          npm test\n")}, AUTOMATED), "found")
+        self.assertEqual(status({"sub/.github/workflows/a.yml": "- run: npm test"}, AUTOMATED), "not found")
+
+    def test_other_build_systems(self):
+        for name, text in {
+                ".gitlab-ci.yml": "unit:\n  stage: test\n  script:\n    - npm ci\n    - npm test\n", "bitbucket-pipelines.yml": "script:\n- npm test\n",
+                ".circleci/config.yml": "steps:\n  - run:\n      name: Unit\n      command: |\n        npm test\n", ".travis.yml": "script: pytest\n",
+                "azure-pipelines.yml": "steps:\n- script: npm test\n", "buildspec.yml": "phases:\n  build:\n    commands:\n      - go test ./...\n",
+                "Jenkinsfile": "stage('x') { steps { sh 'npm ci'\n sh \"\"\"\n npm test\n\"\"\" } }"}.items():
+            self.assertEqual(status({name: text}, AUTOMATED), "found", name)
+            self.assertEqual(status({name: text.replace("test", "build").replace("pybuild", "true")}, AUTOMATED), "not found", name)
+
+
 class Files(unittest.TestCase):
     def test_setup_needs_a_heading_and_a_command(self):
         title = "Setup"
@@ -93,6 +165,17 @@ class Files(unittest.TestCase):
         self.assertEqual(status({"README.md": "# App\nWe run a shop. `nice`\n"}, title), "not found")
         self.assertEqual(status({"README.md": "# App\n## Setup\nAsk the old team.\n"}, title), "not found")
         self.assertEqual(status({"a.py": "x = 1\n"}, title), "not found")
+
+    def test_setup_prefers_the_top_folder_and_knows_scripts(self):
+        good = "## Setup\n`make run`\n"
+        self.assertIn("README.md: has", row(new_folder({"README.md": good, "a/README.md": good, "docs/install.md": good}), "Setup").details[0])
+        self.assertIn("not in the top folder", row(new_folder({"README.md": "# App\n", "a/README.md": good}), "Setup").details[0])
+        fastlane = "fastlane documentation\n----\n# Installation\n`x`\nThis README.md is auto-generated and will be re-generated every time [_fastlane_](x) is run.\n"
+        self.assertEqual(status({"fastlane/README.md": fastlane}, "Setup"), "not found")
+        script = row(new_folder({"bin/setup": "#!/bin/sh\n", "setup.sh": "x\n"}), "Setup")
+        self.assertEqual(script.status, "found")
+        self.assertIn("setup.sh: a setup script. We didn't run it", script.details[0])
+        self.assertIn("No written steps", script.details[-1])
 
     def test_starter_kit_readme_is_not_setup_help(self):
         text = "This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](x).\n## Getting Started\n`npm run dev`\n"
@@ -107,6 +190,20 @@ class Files(unittest.TestCase):
         self.assertEqual(status({"package.json": "{not json"}, "Lockfiles"), "couldn't check")
         self.assertEqual(status({"requirements.txt": "flask==3.1.0\n# note\n-r more.txt\n"}, "Lockfiles"), "found")
         self.assertEqual(status({"requirements.txt": "flask==3.1.0\nrequests>=2\n"}, "Lockfiles"), "not found")
+
+    def test_exact_versions(self):
+        for line, expected in {"flask==3.*": "not found", "flask>=1": "not found", "flask>=1,==3.1": "found", "flask===3.1": "found", "flask==3.1 ; python_version>'3'": "found",
+                               "a @ git+https://example.com/a": "not found", f"a @ git+https://example.com/a@{'a' * 40}": "found", "https://example.com/a-1.whl": "found"}.items():
+            self.assertEqual(status({"requirements.txt": line + "\n"}, "Lockfiles"), expected, line)
+        self.assertIn("may be missing", str(row(new_folder({"requirements.txt": "flask==3.1\n"}), "Lockfiles").details))
+        self.assertNotIn("may be missing", str(row(new_folder({"requirements.txt": "flask==3.1 \\\n    --hash=sha256:aa\n"}), "Lockfiles").details))
+        self.assertEqual(status({"requirements/base.txt": "flask\n"}, "Lockfiles"), "not found")
+
+    def test_package_lists_we_cannot_read_are_not_called_missing(self):
+        for name in ("pom.xml", "app/build.gradle.kts", "Shop.csproj"):
+            folder = new_folder({name: "stripe", "a.py": ""})
+            self.assertEqual(row(folder, "Lockfiles").status, "couldn't check", name)
+            self.assertEqual(row(folder, "Outside services").status, "couldn't check", name)
 
     def test_lockfile_result_is_split_when_only_one_part_has_it(self):
         folder = new_folder({"a/package.json": '{"dependencies": {"x": "1"}}', "a/yarn.lock": "", "b/Gemfile": "gem 'rails'\n"})
@@ -132,15 +229,7 @@ class Files(unittest.TestCase):
         self.assertEqual(status({"tests/test_a.py": "# def test_a():\n"}, "Tests"), "not found")
         self.assertEqual(status({"tests/helpers.py": "x = 1\n"}, "Tests"), "not found")
         self.assertEqual(status({"src/latest.js": "test('x')\n"}, "Tests"), "not found")
-
-    def test_automated_build(self):
-        title, path = "Automated build", ".github/workflows/a.yml"
-        for command in ("- run: npm test", "- run: npm install && npm test", "- run: php artisan test", "- run: ./gradlew check", "- run: python -m pytest",
-                        "- run: npm run test-ci", "- run: uv run tox run -e py"):
-            self.assertEqual(status({path: f"jobs:\n  a:\n    steps:\n      {command}\n"}, title), "found", command)
-        for command in ("# - run: npm test", "- name: npm test", "- run: pip install pytest", '- run: echo "npm test"', "- run: npm run testimonials"):
-            self.assertEqual(status({path: f"jobs:\n  a:\n    steps:\n      {command}\n"}, title), "not found", command)
-        self.assertEqual(status({"sub/" + path: "- run: npm test"}, title), "not found")
+        self.assertEqual(status({"tests/a.html": "<script>test('x')</script>", "tests/a.css": "/* */ test('x')"}, "Tests"), "not found")
 
     def test_migrations(self):
         self.assertEqual(status({"app/migrations/0001_a.py": ""}, "Database"), "found")
@@ -186,6 +275,15 @@ class Settings(unittest.TestCase):
         for value in ("FAKEVALUE", "FAKEBODY", "QUJD", "fake-", "line one"):
             self.assertNotIn(value, out)
 
+    def test_names_inside_a_value_are_not_printed(self):
+        text = 'G_KEY={\n"private_key": "x"\nINNER_ONE=1\n}\nT_KEY=abc \\\nINNER_TWO=zz\nLAST_KEY=1\n'
+        _, out, _ = run(new_folder({".env.example": text}))
+        self.assertIn("G_KEY, LAST_KEY, T_KEY", out)
+        self.assertNotIn("INNER", out)
+        _, out, _ = run(new_folder({".env.example": 'A_KEY="never ends\nB_KEY=1\n'}))
+        self.assertNotIn("B_KEY", out)
+        self.assertIn("some names may be missing", out)
+
     def test_a_key_typed_as_a_name_is_hidden(self):
         fake = "AKIA" + "FAKE0" * 3 + "0"
         _, out, _ = run(new_folder({"a.py": f"os.environ['{fake}']\n"}))
@@ -215,6 +313,19 @@ class OddFolders(unittest.TestCase):
         self.assertLess(time.time() - start, 20)
         self.assertIn("WINDOWS_NAME", out)
         self.assertIn("exact versions", out)
+
+    def test_files_made_to_be_slow(self):
+        path, many = ".github/workflows/a.yml", 1_900_000
+        for name, files in {
+                "blank lines": {path: "\n" * many + "x", ".gitmodules": "\n" * many, "README.md": "\n" * many, "Jenkinsfile": "\n" * many},
+                "one long command": {path: "- run: " + "gradle " * 250_000, ".gitlab-ci.yml": "script: " + "npm run test- " * 130_000},
+                "lists": {path: "script:\n" + "- script:\n" * 20_000 + " - x\n" * 100_000, "go.mod": "require " + "a." * 900_000},
+                "quotes": {"Jenkinsfile": "sh '" * 400_000, "b/Gemfile": "gem " * 400_000, ".env.example": " " * many},
+                "spaces": {path: " " * many, "README.md": "# install" + " " * many, "tests/a.js": " " * many, "a.js": "{A}" + " " * many, ".gitmodules": " " * many},
+                "equals": {"README.md": "x\n" + "=" * many + "x", "pyproject.toml": "[" * many, "requirements.txt": "=" * many, "c/requirements.txt": "a" * many}}.items():
+            start = time.time()
+            self.assertEqual(run(new_folder(files))[0], 0)
+            self.assertLess(time.time() - start, 8, name)
 
     def test_a_folder_we_cannot_open_is_not_called_empty(self):
         folder = new_folder({"a.py": "x = 1\n", "tests/test_a.py": "def test_a(): pass\n"})
@@ -253,6 +364,152 @@ class History(unittest.TestCase):
         self.assertEqual(rows(outer / "inner", "Who made"), [])
         (outer / "inner/.git").mkdir()  # an empty .git must not fall back to the parent either
         self.assertEqual(row(outer / "inner", "Change history").status, "couldn't check")
+
+    def refused(self, folder, why):
+        """Git must not even be started."""
+        with mock.patch.object(handover.Git, "__call__", side_effect=AssertionError("git was started")):
+            results = rows(folder, "Change history")
+        self.assertEqual(results[0].status, "couldn't check")
+        self.assertIn(why, results[0].details[0])
+        self.assertEqual(rows(folder, "Files over"), [])
+
+    def private(self):
+        """Another repository on the same computer. The tool must never read it."""
+        folder = new_folder({"client-name.sql": b"0" * 6_000_000}, history=True)
+        save(folder, B, 5, ["."])
+        return folder
+
+    def test_git_folder_pointing_at_another_repository(self):
+        private = self.private() / ".git"
+        for name, text in {"commondir": f"{private}\n", "objects/info/alternates": f"{private}/objects\n", "objects/info/http-alternates": "https://example.com/x\n"}.items():
+            for content in (text, ""):
+                folder = self.project()
+                write(folder / ".git", {name: content})
+                self.refused(folder, "points to another place")
+        for part in ("refs", "objects", "HEAD", "packed-refs", "config", "refs/heads/main", "index"):
+            folder = self.project()
+            here = folder / ".git" / part
+            if here.exists():
+                here.rename(TEMP / f"{folder.name}-{here.name}")
+            here.symlink_to(private / part)
+            self.refused(folder, "links to other places")
+
+    def test_git_settings_pointing_at_other_files(self):
+        for text in ("[include]\n\tpath = /dev/zero\n", '[IncludeIf "gitdir:/"] path = x\n', "[core]\n\tworktree = /\n", "[core] WorkTree=/\n"):
+            for name in ("config", "config.worktree"):
+                folder = self.project()
+                path = folder / ".git" / name
+                write(folder / ".git", {name: (path.read_text() if path.exists() else "") + text})
+                self.refused(folder, "settings point to other")
+        folder = self.project()
+        os.mkfifo(folder / ".git/pipe")
+        self.refused(folder, "special files")
+
+    def test_git_folder_we_cannot_fully_open(self):
+        folder = self.project()
+        (folder / ".git/objects").chmod(0)
+        try:
+            if os.access(folder / ".git/objects", os.R_OK):
+                self.skipTest("running as an administrator")
+            self.refused(folder, "can't be opened")
+        finally:
+            (folder / ".git/objects").chmod(stat.S_IRWXU)
+
+    def test_git_file_instead_of_a_folder(self):
+        private, folder = self.private(), new_folder({"a.py": ""})
+        write(folder, {".git": f"gitdir: {private}/.git\n"})
+        self.refused(folder, "linked copy")
+
+    def test_branch_names_that_climb_out_of_the_folder(self):
+        private = self.private()
+        for ref in (f"../../../{private.name}/.git/refs/heads/main", f"refs/heads/../../../../{private.name}/.git/refs/heads/main", f"{private}/.git/refs/heads/main"):
+            folder = self.project()
+            write(folder / ".git", {"HEAD": f"ref: {ref}\n"})
+            self.assertEqual(row(folder, "Change history").status, "couldn't check")
+
+    def test_linked_working_copies_are_not_followed(self):
+        private, folder = self.private(), self.project()
+        write(folder / ".git/worktrees/x", {"HEAD": git(private, "rev-parse", "HEAD") + "\n", "commondir": f"{private}/.git\n", "gitdir": f"{private}/.git\n"})
+        result = row(folder, "Files over")
+        self.assertEqual((result.status, result.details), ("not found", ["None"]))
+        self.assertIn("1 change on", row(folder, "Change history").details[0])
+
+    def test_replaced_history_shows_the_real_one(self):
+        folder = self.project()
+        for days in (20, 10):
+            save(folder, B, days)
+        git(folder, "replace", "--graft", "HEAD")
+        self.assertIn("3 changes", row(folder, "Change history").details[0])
+        folder = self.project()
+        save(folder, B, 20)
+        write(folder / ".git", {"info/grafts": git(folder, "rev-parse", "HEAD") + "\n"})
+        self.assertIn("2 changes", row(folder, "Change history").details[0])
+
+    def test_a_normal_git_folder_with_a_socket_is_fine(self):
+        folder = self.project()
+        here = os.getcwd()
+        os.chdir(folder / ".git")  # socket addresses must be short
+        try:
+            with contextlib.closing(socket.socket(socket.AF_UNIX)) as s:
+                s.bind("fsmonitor--daemon.ipc")
+        finally:
+            os.chdir(here)
+        self.assertEqual(row(folder, "Change history").status, "found")
+
+    def test_broken_dates(self):
+        for bad in ("", " garbage", " 99999999999999999999999 +0000", " -5 +0000"):
+            for ref in ("refs/heads/main", "refs/heads/other"):
+                folder = self.project()
+                text = re.sub("(?m)^(committer .*?>).*", lambda m: m.group(1) + bad, git(folder, "cat-file", "commit", "HEAD")) + "\n"
+                git(folder, "update-ref", ref, git(folder, "hash-object", "-t", "commit", "-w", "--literally", "--stdin", send=text.encode()))
+                code, out, _ = run(folder)
+                self.assertEqual(code, 0)
+                self.assertIn("Languages and size: FOUND", out)
+                title = "Change history" if ref.endswith("main") else "Branches"
+                result = row(folder, title)
+                self.assertEqual(result.status, "couldn't check", (bad, ref))
+                self.assertIn("broken date", result.details[0])
+
+    def test_merges(self):
+        folder = self.project()
+        write(folder, {"b.py": "y = 1\n" * 30})
+        save(folder, B, 20, ["b.py"])
+        side = git(folder, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "side", who=B, days_ago=15)
+        merge = git(folder, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-p", side, "-m", "merge", who=C, days_ago=14)
+        git(folder, "update-ref", "HEAD", merge)
+        self.assertIn("3 changes by 2 people", str(row(folder, "Who made").details))  # the merge itself isn't counted
+
+    def test_moved_files_count_under_both_names(self):
+        folder = new_folder({"old.py": "y = 1\n" * 30}, history=True)
+        save(folder, B, 900, ["."])
+        git(folder, "mv", "old.py", "new.py")
+        git(folder, "config", "diff.renames", "true")
+        save(folder, A, 10)
+        self.assertIn("1 change by 1 person", str(row(folder, "Who made").details))
+        self.assertEqual({p for c in handover.read_changes(handover.Git(folder))[0] if c.when > time.time() - 100 * 86400 for p in c.files}, {"old.py", "new.py"})
+
+    def test_the_marker_between_changes_cannot_be_guessed(self):
+        seen = []
+        for _ in range(2):
+            handover.read_changes(lambda *args: seen.append(args))
+        self.assertNotEqual(seen[0], seen[1])
+
+    def test_only_one_person(self):
+        details = row(self.project(), "Who made").details
+        self.assertIn("In the 12 months before that: 1 change by 1 person", details)
+        self.assertNotIn("busiest", str(details))
+
+    def test_people_without_an_email(self):
+        folder = self.project()
+        for name in ("Demo One", "Demo Two", "Demo Two", "single"):
+            save(folder, (name, ""), 9)
+        self.assertIn("5 changes by 4 people", str(row(folder, "Who made").details))
+
+    def test_first_change_counts_with_show_root_off(self):
+        folder = self.project()
+        git(folder, "config", "log.showRoot", "false")
+        save(folder, B, 5)
+        self.assertIn("1 file changed", str(row(folder, "Who made").details))
 
     def test_no_changes_yet_and_partial_copies(self):
         self.assertEqual(row(new_folder({"a.py": ""}, history=True), "Change history").status, "couldn't check")
@@ -379,6 +636,16 @@ class History(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": str(folder / "bin")}):
             self.assertEqual(row(folder, "Change history").status, "couldn't check")
         self.assertFalse((folder / "ran").exists())
+        # "." in PATH means "whatever folder you are in", so it must not be used either
+        here, other = os.getcwd(), self.project()
+        os.chdir(folder / "bin")
+        try:
+            with mock.patch.dict(os.environ, {"PATH": f".{os.pathsep}{os.environ['PATH']}"}):
+                self.assertEqual(row(other, "Change history").status, "found")
+                self.assertTrue(os.path.isabs(handover.Git(other).program))
+        finally:
+            os.chdir(here)
+        self.assertFalse((folder / "ran").exists())
 
     def test_linked_git_folder(self):
         source, folder = self.project(), new_folder({"a.py": ""})
@@ -403,7 +670,7 @@ class Promises(unittest.TestCase):
 
     def test_works_offline_and_never_writes(self):
         code = (REPO / "handover.py").read_text()
-        for word in ("urllib", "http.client", "socket", "requests.", ".write(", "write_text", "unlink", "rmtree", "shell=True", "os.system"):
+        for word in ("urllib", "http.client", "import socket", "requests.", ".write(", "write_text", "unlink", "rmtree", "shell=True", "os.system"):
             self.assertNotIn(word, code)
 
     def test_git_only_reads(self):
