@@ -1,0 +1,82 @@
+Looked at 16 files and opened 14. Nothing was changed or sent anywhere.
+
+1. Languages and size: FOUND
+   - JavaScript: 6 files, 37 lines
+   - Python: 1 file, 11 lines
+   - SQL: 2 files, 7 lines
+   Ask: Which parts are live today, and which are unfinished?
+
+2. Setup instructions: FOUND
+   - README.md: has a setup section with commands. We didn't try them
+   Ask: Can someone new follow these steps on a clean computer and get it running? Please show us once.
+
+3. Lockfiles (the exact version of each package): FOUND
+   - web/package.json: package-lock.json
+   Ask: Which exact versions run on the live system today?
+
+4. Lockfiles (the exact version of each package): NOT FOUND
+   - reports/requirements.txt: 2 packages with no exact version
+   Ask: Which exact versions run on the live system today?
+
+5. Tests: FOUND
+   - 1 test file: web/test/price.test.js. We didn't run them
+   Ask: Do the tests pass today, and what do they leave out?
+
+6. Automated build that runs the tests: NOT FOUND
+   - .github/workflows/build.yml: there's an automated build, but nothing in it mentions tests
+   Ask: What has to pass before a change goes live, and who can skip it?
+
+7. Database migrations (the steps that build the database): FOUND
+   - 2 files in db/migrations
+   Ask: Does the live database match these files, or was it also changed by hand?
+
+8. Settings the app needs (names only): FOUND
+   - Listed in .env.example: DATABASE_URL, SENDGRID_API_KEY, STRIPE_SECRET_KEY
+   - Used in the code but not in an example file: PORT, RECEIPT_FROM, REPORTS_BUCKET
+   Ask: Where is each live value stored, who can see it, and which ones should we replace?
+
+9. Outside services named in the code: FOUND
+   - Stripe (payments): web/package.json, setting STRIPE_SECRET_KEY
+   - Amazon Web Services: reports/requirements.txt
+   - SendGrid (email): web/package.json, setting SENDGRID_API_KEY
+   - A database: reports/requirements.txt, web/package.json and 1 more
+   Ask: Whose account is each one in, who pays for it, and what breaks if it stops?
+
+10. Deploy files: FOUND
+   - web/Dockerfile
+   Ask: Please put one small change live while we watch. How do you undo it?
+
+11. Code or files kept somewhere else: NOT FOUND
+   - No linked repositories or Git LFS
+   Ask: Can you give us every other code repository and file store this project needs?
+
+12. Change history (git): FOUND
+   - 10 changes on the open branch. The first was 4 years ago
+   Ask: Is this the full history, or was the project moved here from somewhere else?
+
+13. Who made the recent changes (counts only): FOUND
+   - Newest change: 4 months ago
+   - In the 12 months before that: 6 changes by 3 people
+   - The busiest person made 4 of those 6 changes
+   - 13 files changed. 10 of them were changed by the same one person and nobody else
+   - 1 change by bots left out
+   - This counts changes, not effort or quality. Work that was squashed into one change is credited to one person
+   Ask: Who else could fix this if the person who knows it best is away?
+
+14. Code with no change for 2 years: FOUND
+   - 2 of 9 code files, oldest first: db/migrations/001_bookings.sql, web/src/old-export.js
+   Ask: Which parts are finished and stable, not used any more, or hard to change?
+
+15. Branches that were never merged: FOUND
+   - 2 of 3 branches in this copy not merged into main. 1 of them had no change for 6 months
+   - Work merged with 'squash' can show up here too. Branch names aren't printed, because they often include a person's name
+   Ask: Is there unfinished or live work that isn't in the main branch?
+
+16. Files over 5 MB in git, now or in the past: FOUND
+   - exports/old-backup.sql (7 MB, only in the history or another branch)
+   Ask: Were backups or customer data ever saved in git?
+
+13 found, 3 not found, 0 couldn't check. This is a list of questions, not a score.
+'Found' isn't always good, and 'not found' isn't always bad. Ask before you judge.
+This can't see who owns your accounts, the live system, backups, bugs, or work that was never saved to git.
+It doesn't check security. For that, see github.com/slashdevhq/ai-built-app-security-audit

@@ -31,6 +31,7 @@ OLD_CODE = 2 * YEAR          # code files with no change for this long are count
 OLD_BRANCH = YEAR // 2       # the same for branches that were never merged
 LARGE = 5_000_000            # bytes. Files in git above this are listed
 MAX_READ = 2_000_000         # bytes. Bigger files are counted as "not opened"
+LONG_LINE = 2_000            # characters. The rest of a longer line isn't read, so no file can make a pattern run for minutes
 GIT_SECONDS = 120            # give up on one git command after this
 
 LANGUAGES = {
@@ -122,6 +123,11 @@ def read_folder(root):
                     if text is None:
                         skipped[f"text files over {MAX_READ // 1_000_000} MB"] += 1
                     else:
+                        lines = text.split("\n")
+                        long = 0 if name.lower().endswith(".json") else sum(len(line) > LONG_LINE for line in lines)  # JSON isn't read with patterns
+                        if long:  # keep the last character, because it may close a quote
+                            text = "\n".join(line[:LONG_LINE - 1] + line[-1] if len(line) > LONG_LINE else line for line in lines)
+                            skipped[f"the rest of lines over {LONG_LINE:,} characters"] += long
                         texts[rel(path)] = text
             except OSError:
                 unreadable.append(rel(path))
@@ -210,7 +216,7 @@ MANIFESTS = {
 # Package lists for Java, Android, .NET and others. We know they exist, but can't read them
 OTHER_LISTS = re.compile(r"(?i)(?:^|/)(?:pom\.xml|build\.gradle(?:\.kts)?|[^/]+\.(?:cs|vb|fs)proj|packages\.config|directory\.packages\.props|"
                          r"build\.sbt|mix\.exs|package\.swift)$")
-EXACT = re.compile(r"===?[ \t]*[^\s*,;]+(?=$|[\s,;])|(?:\.whl|\.tar\.gz|\.zip|@[0-9a-f]{40})(?=$|[\s#;])")
+EXACT = re.compile(r"^[^;#]*?===?[ \t]*[^\s*,;=]+(?=$|[\s,;])|(?:\.whl|\.tar\.gz|\.zip|@[0-9a-f]{40})(?=$|[\s#;])")
 
 
 def is_requirements(rel):
@@ -300,100 +306,61 @@ def is_ci(rel):
                           r"bitbucket-pipelines|buildspec|cloudbuild|codemagic)\.ya?ml$|^jenkinsfile$", rel))
 
 
-# How a command in a build file is recognized as "runs the tests"
-TEST_PROGRAMS = set("pytest py.test pest phpunit paratest vitest jest mocha ava karma rspec cucumber behat tox nox unittest gotestsum ctest".split())
-RUNNERS = set("npm yarn pnpm bun npx bunx turbo nx lerna ng react-scripts vue-cli-service deno composer artisan sail manage.py setup.py hatch poe pdm "
-              "rake rails fastlane go cargo flutter dart melos dotnet swift xcodebuild make just task mix sbt bazel playwright".split())
-JAVA = {"gradle", "gradlew", "mvn", "mvnw"}
-NO_TEST = set("echo printf pip pip3 apt apt-get apk brew gem export cat cp mv rm mkdir ls cd chmod curl wget git grep test [ which docker-build".split())
-INSTALLS = {"install", "add", "i", "ci", "require", "sync", "update", "remove", "uninstall", "lock"}
-TAKES_A_VALUE = {"-w", "--workspace", "workspace", "--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "-p", "--project", "--projects", "-f", "--scope",
-                 "--with", "--group", "--only", "--extra", "-x", "--exclude", "--exclude-task", "-n", "--name"}
-TEST_WORD = re.compile(r"(?:test|tests|e2e)(?:[:.-][\w:.-]+)?$|[\w.-]+:(?:test|e2e)$")
-JAVA_TEST = re.compile(r"(?:[\w-]*:)*(?!(?:assemble|compile|package|lint))(?:check|connectedCheck|build|test|test[A-Z]\w*|\w+Tests?)$")
-MAVEN_TEST = {"test", "verify", "integration-test", "package", "install", "deploy"}
-NOT_ABOUT_TESTS = re.compile(r"(?:build|lint|format|prettier|eslint|type-?check|tsc|start|dev|deploy|release|publish|docs?|clean|generate|config|init|version|pack|login|view|audit|cache|global|exec|dlx)(?:[:.-].*)?$")
+# "Found" needs one of these plain commands alone on its line. Anything harder is "couldn't check"
+PLAIN = re.compile(
+    r"(?:npm (?:run )?test|(?:yarn|pnpm)(?: run)? test|(?:python3? -m )?pytest(?: -v+)?|(?:php )?artisan test|(?:\./)?vendor/bin/(?:phpunit|pest)|go test(?: -v)?"
+    r"|cargo test|dotnet test|(?:mvn|\./mvnw)(?: -B)?(?: clean)? test|(?:gradle|\./gradlew)(?: clean)? test|(?:bundle exec )?rspec|flutter test)"
+    r"(?: (?:--|--coverage|--ci|--silent|--verbose|--parallel|-race|-cover|-q|--no-daemon|--no-restore|--no-build|--workspace|--all-features|--release|[\w.][\w./-]*))*")
+COMMAND_KEYS = set("run script before_script after_script command commands bash pwsh powershell".split())
+MENTIONS = re.compile(r"(?i)(?<!la)test|rspec|(?<![a-z])specs?(?![a-z])|e2e|jest|mocha|jasmine|karma|cypress|playwright|[pjnx]unit|coverage|behat|codecept|cucumber"
+                      r"|ginkgo|gradle|maven|\b(?:ava|pest|tox|nox|mvnw?|sbt)\b")
+ELSEWHERE = re.compile(
+    r"\buses['\"]?[ \t]*:[ \t]*['\"]?(?!actions/|[\w.-]+/setup-)[\w.]|!reference|^[ \t]+trigger:|@Library|\blibrary\b|\bload\b|\bbuild job\b|^[ \t]*\w+\(\)"
+    r"|^[ \t-]*(?:include|template|extends|orbs|pipe|task|args|arguments)[ \t]*:")
+VARIABLE = re.compile(r"\$|%\w+%|^[ \t-]*\*|:[ \t]*\*")
+SCRIPT = re.compile(
+    r"(?:^|[\s\"'(;&|=])\.{1,2}/\w|(?:^[ \t]*(?:-[ \t]+)*(?:\w+:[ \t]+)?|[\"'(;&|][ \t]*)[\w.-]+/[\w.-]|\.(?:sh|bash|ps1|bat|cmd|py|js|mjs|ts|rb|php|pl)(?![\w.])"
+    r"|\b(?:make|just|task|rake|fastlane|turbo|nx|lerna|invoke|ant|docker|docker-compose|bazel|hatch|poe|pre-commit)\b"
+    r"|\b(?:bash|sh|zsh|source|deno|node|python[\d.]*|ruby|php)[ \t]+[^-\s'\"]"
+    r"|\b(?:(?:npm|bun)[ \t]+run(?:-script)?|(?:pnpm|yarn|composer)(?:[ \t]+run(?:-script)?)?)[ \t]+(?!run\b|(?:i|install|add|build|lint|format|typecheck"
+    r"|start|dev|--frozen-lockfile|--immutable)(?![\w:-]))[\w-]")
+GROOVY = re.compile(r"""('{3}(?:.*?'{3}|.*)|"{3}(?:.*?"{3}|.*)|'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?)|//[^\n]*|/\*(?:.*?\*/|.*)""", re.S)
+JENKINS = re.compile(r"""[ \t]*(?:\w+[ \t]*\{[ \t]*)*(?:sh|bat)[ \t(]+(?:script:[ \t]*)?(['"])([^'"]+)\1[ \t)}]*""")
 
 
-def build_commands(rel, text):
-    """The commands in an automated build file. Names, cache keys and comments aren't commands."""
-    text = text.replace("\\\n", " ")
-    if not rel.lower().endswith((".yml", ".yaml")):  # Jenkinsfile: sh 'command'
-        found, at = [], re.compile(r"\b(?:sh|bat|powershell)\b[ \t(]*(?:script:[ \t]*)?(\'\'\'|\"\"\"|'|\")")
-        m = at.search(text)
-        while m:
-            end = text.find(m.group(1), m.end())
-            end = len(text) if end < 0 else end
-            found += text[m.end():end].split("\n")
-            m = at.search(text, end + 1)
-        return found
-    found, lines, i = [], text.split("\n"), 0
-    while i < len(lines):
-        m = re.match(r"([ \t]*)((?:-[ \t]+)*)(?:run|script|scripts|before_script|after_script|commands?|bash|pwsh|powershell)[ \t]*:(.*)", lines[i])
-        i += 1
-        if not m:
+def without_comment(line):
+    """Cuts a '#' comment. A '#' inside quotes isn't one."""
+    return re.sub(r"""('[^']*'|"(?:\\.|[^"\\])*"|['"].*)|(?:^|(?<=[ \t]))#.*""", lambda m: m.group(1) or "", line).rstrip() if "#" in line else line.rstrip()
+
+
+def jenkins_lines(text):
+    text, inside = GROOVY.sub(lambda m: m.group(1) or "\n" * m.group().count("\n"), text), False
+    for number, line in enumerate(text.split("\n"), 1):
+        alone = None if inside else JENKINS.fullmatch(line)
+        inside ^= (line.count("'''") + line.count('"""')) % 2 == 1
+        yield number, without_comment(line), True, alone and alone.group(2)
+
+
+def yaml_lines(text):
+    """Line number, the line, whether it may be a command, and the command if it stands alone. This isn't a full YAML reader: when unsure, it isn't alone."""
+    lines = [(n, line, len(line) - len(line.lstrip())) for n, line in enumerate(map(without_comment, text.split("\n")), 1) if line]
+    block = listed = None  # how far in the key of this "key: |" block, or of this list of commands, starts
+    command = alone = False
+    for (number, line, indent), (_, _, after) in zip(lines, lines[1:] + [(0, "", 0)]):
+        if block is not None and indent > block:
+            yield number, line, command, line.strip() if command and alone else None
+            # After these, the next lines may be text, not commands
+            alone = alone and not (re.search(r"<<|<#|\\$", line) or line.count("'") % 2 or line.count('"') % 2)
             continue
-        indent, value = len(m.group(1)) + len(m.group(2)), re.sub(r"[ \t]#.*", "", m.group(3)).strip()
-        if re.fullmatch(r"(?:&\S+[ \t]+)?[|>][-+\d]*", value):  # the command is the block below
-            while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
-                found.append(lines[i])
-                i += 1
-        elif value:
-            found.append(value)
-        else:  # a list below
-            j = i
-            while j < len(lines) and (not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip()) >= indent):
-                item = re.match(r"[ \t]*-[ \t]+(?![\w-]+:(?:[ \t]|$))(.*)", lines[j])
-                found += [item.group(1)] if item else []
-                j += 1
-    return found
-
-
-def what_it_runs(command):
-    """Returns "test", "script" (a project script we don't follow) or "" for one command."""
-    if re.match(r"[ \t]*(?:if|elif|while|until)?[ \t]*\[", command):
-        return ""
-    words = [w.strip("'\"`(){}[],") for w in command[:5000].split()[:200]]
-    while words and (words[0] in ("", "sudo", "time", "env", "then", "do", "if", "!", "exec", "xvfb-run", "cross-env", "-") or re.match(r"\w+=", words[0])):
-        words = words[1:]
-    if not words or words[0].startswith("#") or {"--version", "--help", "--dry-run"} & set(words):
-        return ""
-    names = [re.sub(r"\.(?:bat|cmd|exe)$", "", w.replace("\\", "/").rsplit("/", 1)[-1]) for w in words]
-    if names[0] in NO_TEST:
-        return ""
-    runner, skip, script, name_seen = None, False, "", False
-    for before, word, name in zip([""] + words, words, names):
-        if skip:
-            skip = False
-        elif word in TAKES_A_VALUE:
-            skip = True
-        elif word == "--" and runner:
-            break
-        elif runner in JAVA:
-            if JAVA_TEST.match(word) if "gradle" in runner else word in MAVEN_TEST:
-                return "" if re.search(r"skipTests|maven\.test\.skip|(?:-x|--exclude-task)[ =]+\S*(?:test|check)", command) else "test"
-        elif name in TEST_PROGRAMS or (name == "--test" and names[0] == "node"):
-            return "test"
-        elif runner and (TEST_WORD.match(word) or (word == "t" and runner in ("npm", "pnpm", "bun")) or (runner == "fastlane" and word in ("scan", "run_tests"))
-                         or (runner == "xcodebuild" and word == "test-without-building")):
-            return "test"
-        elif name == "run" and "cypress" in names:
-            return "test"
-        elif word in INSTALLS and before != "run" and runner not in ("make", "just", "task"):
-            return ""
-        elif name in RUNNERS or name in JAVA:
-            runner = name
-        elif runner in ("npm", "yarn", "pnpm", "bun", "make", "just", "task", "composer", "rake", "fastlane", "poe", "hatch") and word != "run" \
-                and not word.startswith("-") and (not name_seen or runner in ("make", "just", "task")):
-            name_seen = True  # npm scripts have one name, make can run several targets
-            script = script if NOT_ABOUT_TESTS.match(word) else "script"
-    inner = [w for w in words if not w.startswith("-")]
-    if inner and names[0] in ("bash", "sh", "zsh", "source", ".", "python", "python3", "node", "php", "ruby", "pwsh") and "--check" not in words:
-        inner = inner[1:]
-    starts_project_file = inner and "--check" not in words and (
-        re.match(r"(?!(?:\./)?(?:vendor|node_modules)/)(?:\.{1,2}/|(?:\w+/)*(?:scripts?|bin|ci|tools)/)", inner[0]) or re.search(r"\.(?:sh|ps1|py|js|mjs|rb|php)$", inner[0]))
-    bare = runner in ("make", "rake", "just") and inner[-1:] == [runner]  # its default target
-    return "script" if script or bare or words[0].startswith("$") or (starts_project_file and runner is None) else ""
+        dashes, key, value = re.match(r"[ \t]*((?:-[ \t]+)*)(?:['\"]?([\w.-]+)['\"]?[ \t]*:(?=[ \t]|$))?[ \t]*(.*)", line).groups()
+        column, in_list = indent + len(dashes) if key else indent, dashes and not key and listed is not None and indent >= listed
+        command, alone = key in COMMAND_KEYS or value.startswith("&") or not key, key in COMMAND_KEYS or in_list
+        block = column if re.fullmatch(r"(?:&\S+[ \t]+)?[|>][-+\d]*", value) else None
+        if block is None:
+            yield number, line, command, value if alone and after <= column else None
+        elif ">" in value:  # these lines become one long command
+            alone = False
+        listed = column if key in COMMAND_KEYS and not value else listed if in_list else None
 
 
 def check_automation(f):
@@ -401,19 +368,32 @@ def check_automation(f):
     builds = [r for r in f.texts if is_ci(r)]
     if not builds:
         return Row(title, MISSING, ["No automated build file that we know. It may be set up on a website instead"], question)
-    tests, scripts = [], []
+    unsure = []
     for rel in builds:
-        results = {what_it_runs(part) for line in build_commands(rel, f.texts[rel]) for part in re.split(r"&&|\|\||[;|]", line)}
-        shared = re.search(r"(?m)^[ \t]*(?:-[ \t]+)?uses:[ \t]*['\"]?(?:\./|[^\s#]+\.ya?ml@)|^include:", f.texts[rel])  # another build file
-        if "test" in results:
-            tests.append(rel)
-        elif "script" in results or shared:
-            scripts.append(rel)
-    if tests:
-        return Row(title, FOUND, [f"{some(tests)}: has a test command. We can't see if it's switched on or passing"], question)
-    if scripts:
-        return Row(title, UNKNOWN, [f"{some(scripts)}: it runs scripts we didn't follow, and they may run the tests"], question)
-    return Row(title, MISSING, [f"{some(builds)}: there's an automated build, but we didn't see a test command in it. Ask whether the tests run"], question)
+        text, why = f.texts[rel], []  # what we can't judge, with the most useful reason first
+        if any(len(line) >= LONG_LINE for line in text.split("\n")):
+            why.append((2, 0, "has a very long line that we didn't read"))
+        if base(rel).lower() == ".travis.yml" and not re.search(r"(?m)^[ \t]*script[ \t]*:", text):
+            why.append((2, 0, "leaves the test command to Travis, which picks one itself"))
+        for number, line, command, alone in (yaml_lines if rel.lower().endswith("ml") else jenkins_lines)(text):
+            if alone and PLAIN.fullmatch(alone.strip("'\"")):
+                # A long word with a number in it could be a password or a key
+                shown = re.sub(r"[\w+=-]{16,}", lambda m: "[hidden]" if re.search(r"\d", m.group()) else m.group(), line.strip())
+                return Row(title, FOUND, [f"{rel}, line {number}: {shown[:100]}", "We can't see if it's switched on or passing"], question)
+            for rank, hit, reason in (
+                    (0 if command else 1, MENTIONS.search(line), "mentions tests or a test tool, but not as a plain command we know"),
+                    (2, ELSEWHERE.search(line), "uses a ready-made step or a shared file we didn't follow"),
+                    (3, command and SCRIPT.search(line), "runs a script or tool we didn't follow"),
+                    (4, command and VARIABLE.search(line), "uses a variable in a command")):
+                if hit:
+                    why.append((rank, number, reason))
+        if why:
+            unsure.append((*min(why), rel))
+    if unsure:
+        notes = [rel + (f", line {number}" if number else "") + f": {reason}" for _, number, reason, rel in sorted(unsure)]
+        return Row(title, UNKNOWN, notes[:3] + ([f"{plural(len(notes) - 3, 'more build file')} that we couldn't judge"] if notes[3:] else []),
+                   "Does the automated build run the tests? Please show us the latest run, and the line where they pass.")
+    return Row(title, MISSING, [f"{some(builds)}: there's an automated build, but nothing in it mentions tests"], question)
 
 
 def check_migrations(f):
@@ -627,8 +607,14 @@ def leads_elsewhere(git_folder):
             return "Its git folder points to another place on this computer"
     problems = []
     for folder, dirs, names in os.walk(git_folder, onerror=problems.append):
+        if Path(folder) == git_folder:  # git never uses the hooks here, so links in there are harmless
+            dirs[:] = [d for d in dirs if d != "hooks"]
         for name in dirs + names:
-            mode = os.lstat(os.path.join(folder, name)).st_mode
+            try:
+                mode = os.lstat(os.path.join(folder, name)).st_mode
+            except OSError as error:
+                problems.append(error)
+                continue
             if stat.S_ISLNK(mode):
                 return "Its git folder has links to other places in it"
             if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISSOCK(mode)):  # git's own file watcher uses a socket
@@ -652,25 +638,26 @@ Change = namedtuple("Change", "when person files")
 
 
 def read_changes(git):
-    """Every change on the open branch, and how many were by bots. People become anonymous groups here, and nothing after this prints them.
+    """Every change on the open branch, how many were by bots, and the files of each change with a broken date, which is left out.
 
-    Returns None when git failed (with 0) or when some changes have a broken date (with how many).
+    People become anonymous groups here, and nothing after this prints them. The first result is None when git failed.
     """
     mark = secrets.token_hex(16)  # random, so text in the history can't pretend to be a new change
     out = git("log", "--no-merges", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z",
               f"--format=tformat:%x00{mark}%x00%ct%x00%ae%x00%an%x00", "HEAD", "--")
     if out is None:
-        return None, 0
-    raw, bots, broken = [], 0, 0
+        return None, 0, []
+    raw, bots, undated = [], 0, []
     for block in out.split(f"\0{mark}\0")[1:]:
         when, email, name, *files = block.split("\0")
+        files = {p.lstrip("\n") for p in files} - {""}
+        if real_date(when) is None:
+            undated.append(files)
+            continue
         if "[bot]" in name + email:
             bots += 1
             email = name = None
-        broken += real_date(when) is None
-        raw.append((real_date(when), email and email.strip().lower(), name and " ".join(name.lower().split()), {p.lstrip("\n") for p in files} - {""}))
-    if broken:
-        return None, broken
+        raw.append((real_date(when), email and email.strip().lower(), name and " ".join(name.lower().split()), files))
     # The same email, or the same full name, counts as one person
     group = {}
 
@@ -685,7 +672,7 @@ def read_changes(git):
     for _, email, name, _ in raw:
         if name and " " in name:
             group[find(("name", name))] = find(key_of(email, name))
-    return [Change(when, find(key_of(email, name)) if email or name else None, files) for when, email, name, files in raw], bots
+    return [Change(when, find(key_of(email, name)) if email or name else None, files) for when, email, name, files in raw], bots, undated
 
 
 def age(seconds):
@@ -697,11 +684,11 @@ def age(seconds):
     return plural(days // 30, "month") if days < 730 else plural(days // 365, "year")
 
 
-def check_people(changes, bots, now):
+def check_people(changes, bots, undated, now):
     title, question = "Who made the recent changes (counts only)", "Who else could fix this if the person who knows it best is away?"
     people = [c for c in changes if c.person]
     if not people:
-        return Row(title, MISSING, ["No changes made by people"], question)
+        return Row(title, UNKNOWN if undated else MISSING, ["No changes made by people" + (" that have a date we can read" if undated else "")], question)
     newest = max(c.when for c in people)
     recent = [c for c in people if c.when > newest - YEAR]
     by_person, owners = Counter(c.person for c in recent), defaultdict(set)
@@ -722,7 +709,7 @@ def check_people(changes, bots, now):
     return Row(title, FOUND, notes, question)
 
 
-def check_old_code(git, changes, now):
+def check_old_code(git, changes, undated, now):
     title, question = f"Code with no change for {OLD_CODE // YEAR} years", "Which parts are finished and stable, not used any more, or hard to change?"
     tree = git("ls-tree", "-r", "-z", "--name-only", "HEAD")
     if tree is None:
@@ -732,9 +719,13 @@ def check_old_code(git, changes, now):
         for path in c.files:
             last[path] = max(c.when, last.get(path, c.when))
     code = [p for p in tree.split("\0") if is_code(p) and not set(p.split("/")) & SKIP_DIRS]
-    old = sorted((p for p in code if p in last and last[p] < now - OLD_CODE), key=last.get)
+    unclear = set(code) & set().union(*undated)  # we don't know when these last changed
+    note = [f"We can't tell for {plural(len(unclear), 'file')}, because of broken dates"] if unclear else []
+    old = sorted((p for p in code if p in last and p not in unclear and last[p] < now - OLD_CODE), key=last.get)
     if old:
-        return Row(title, FOUND, [f"{len(old):,} of {plural(len(code), 'code file')}, oldest first: {some(old)}"], question)
+        return Row(title, FOUND, [f"{len(old):,} of {plural(len(code), 'code file')}, oldest first: {some(old)}"] + note, question)
+    if note:
+        return Row(title, UNKNOWN, note, question)
     return Row(title, MISSING, [f"None of the {plural(len(code), 'code file')}"], question)
 
 
@@ -751,16 +742,13 @@ def check_branches(git, now):
     def short(ref):  # refs/heads/x and refs/remotes/origin/x are the same branch
         return ref.split("/", 2 if ref.startswith("refs/heads/") else 3)[-1]
 
-    refs, main, broken = {}, None, False
+    refs, main = {}, None
     for line in out.split("\n"):
         ref, when, target = (line.split("\0") + ["", ""])[:3]
         if target:
             main = short(target) if ref == "refs/remotes/origin/HEAD" else main
         elif ref:
             refs[ref] = real_date(when)
-            broken = broken or refs[ref] is None
-    if broken:
-        return Row(title, UNKNOWN, ["A branch has a missing or broken date"], question)
     names = {short(r) for r in refs}
     if main not in names:
         main = next((n for n in USUAL_MAIN if n in names), short(head.strip()))
@@ -771,13 +759,13 @@ def check_branches(git, now):
     newest = {}
     for ref in loose.split("\n"):
         if ref in refs:
-            newest[short(ref)] = max(refs[ref], newest.get(short(ref), 0))
+            newest[short(ref)] = max(refs[ref] or 0, newest.get(short(ref), 0))
     shown = main if main in USUAL_MAIN else "the main branch"
     if not newest:
         return Row(title, MISSING, [f"{plural(len(names), 'branch', 'branches')} in this copy, nothing unmerged. Ask if there are others online"], question)
-    old = sum(when < now - OLD_BRANCH for when in newest.values())
+    old, undated = sum(0 < when < now - OLD_BRANCH for when in newest.values()), sum(when == 0 for when in newest.values())
     return Row(title, FOUND, [f"{len(newest)} of {plural(len(names), 'branch', 'branches')} in this copy not merged into {shown}. "
-                              f"{old} of them had no change for 6 months",
+                              f"{old} of them had no change for 6 months" + (f", and {undated} had a broken date" if undated else ""),
                               "Work merged with 'squash' can show up here too. Branch names aren't printed, because they often include a person's name"],
                question)
 
@@ -823,15 +811,16 @@ def check_history(root, nested):
         return cant("The open branch has no changes saved in it")
     if (git("rev-parse", "--is-shallow-repository") or "").strip() != "false":
         return cant("This copy holds only the latest part of the history. Get a full copy and run it again")
-    changes, bots = read_changes(git)
-    if changes is None and bots:
-        return cant("A change in the history has a missing or broken date")
+    changes, bots, undated = read_changes(git)
     if changes is None:
         return cant("Git couldn't read the whole history in time, or part of it is missing")
-    first = min((c.when for c in changes), default=now)
-    return [Row("Change history (git)", FOUND, [f"{plural(len(changes), 'change')} on the open branch. The first was {age(now - first)} ago"],
+    notes = [f"{plural(len(changes), 'change')} on the open branch. The first was {age(now - min(c.when for c in changes))} ago"] if changes else []
+    if undated:
+        notes.append(f"{plural(len(undated), 'change')} left out, because the date is missing or broken. "
+                     "A new copy won't fix this. Ask a developer to look at the history")
+    return [Row("Change history (git)", FOUND if changes else UNKNOWN, notes or ["Only merges on the open branch"],
                 "Is this the full history, or was the project moved here from somewhere else?"),
-            check_people(changes, bots, now), check_old_code(git, changes, now), check_branches(git, now), check_large(git)]
+            check_people(changes, bots, undated, now), check_old_code(git, changes, undated, now), check_branches(git, now), check_large(git)]
 
 
 # ---------- Run and report ----------

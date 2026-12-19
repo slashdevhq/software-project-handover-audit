@@ -3,6 +3,7 @@
 Each test builds a small made-up project in a new folder in your computer's
 temporary files. Nothing is deleted afterwards, so you can look at them.
 """
+import ast
 import contextlib
 import hashlib
 import io
@@ -72,8 +73,11 @@ class Sample(unittest.TestCase):
 
     def test_readme_shows_the_real_output(self):
         self.assertEqual(self.code, 0)
-        shown = re.search(r"<!-- sample output -->\n```text\n(.*?)```", (REPO / "README.md").read_text(), re.S).group(1)
-        self.assertEqual(shown, self.out)
+        self.assertEqual((REPO / "assets/sample-output.txt").read_text(), self.out)
+        shown = (REPO / "README.md").read_text().split("<!-- sample output -->\n```text\n")[1].split("```")[0].strip().split("\n\n")
+        self.assertEqual(len(shown), 5)
+        for result in shown:
+            self.assertIn(f"\n\n{result}\n\n", self.out)
 
     def test_nothing_in_the_folder_changes(self):
         self.assertEqual(self.before, fingerprint(self.folder))
@@ -89,72 +93,115 @@ class Sample(unittest.TestCase):
 AUTOMATED = "Automated build"
 
 
-def build_file(command):
-    return {".github/workflows/a.yml": f"on: push\njobs:\n  t:\n    steps:\n      - uses: actions/checkout@v4\n      - run: {command}\n"}
-
-
 class AutomatedBuild(unittest.TestCase):
-    def check(self, expected, commands):
-        for command in commands:
-            self.assertEqual(status(build_file(command), AUTOMATED), expected, command)
+    """"Found" and "not found" must never be wrong. "Couldn't check" is fine for anything hard."""
+    FILE = ".github/workflows/a.yml"
 
-    def test_commands_that_run_tests(self):
-        self.check("found", [
-            "npm test", "npm t", "npm run test-ci", "npm run test:unit", "npm ci && npm test", "npm -w web test", "npm --prefix web test", "npm test --prefix web",
-            "pnpm -r test", "pnpm --filter web test", "yarn workspace web test", "npx turbo run test", "npx nx run-many -t test", "npx ng test", "bun test", "deno test",
-            "npx playwright test", "npx cypress run", "npx jest --ci", "node --test", "CI=1 npx vitest run", '"npm test"',
-            "./vendor/bin/pest", "vendor/bin/sail test", "php vendor/bin/phpunit", "php artisan test", "composer test", "python -m pytest", "uv run tox run -e py",
-            "uv run --with pytest pytest", "hatch run test", "python manage.py test", "python -m unittest discover", "docker compose exec -T app pytest -q",
-            "./gradlew testDebugUnitTest", "./gradlew :app:connectedAndroidTest", "./gradlew check", "./gradlew build", "mvn -B verify", "./mvnw test",
-            "go test ./...", "gotestsum ./...", "cargo test", "flutter test", "dotnet test", "fastlane test", "bundle exec fastlane scan", "bin/rails test",
-            "bundle exec rspec", "make test", "xcodebuild -scheme App test", "npm run lint; npm test"])
+    def check(self, expected, texts, name=FILE):
+        for text in texts:
+            found = handover.check_automation(handover.Folder([name], {name: text}, {}, [], 0))
+            self.assertEqual(found.status, expected, text)
 
-    def test_commands_that_do_not(self):
+    def test_plain_commands_are_found(self):
+        commands = ["npm test", "npm run test", "yarn test", "pnpm test", "pytest", "python -m pytest", "pytest -v tests", "php artisan test", "vendor/bin/phpunit",
+                    "./vendor/bin/pest", "go test ./...", "go test -v -race ./...", "cargo test", "dotnet test", "mvn test", "./gradlew test", "bundle exec rspec",
+                    "flutter test", "npm test -- --coverage"]
+        self.check("found", [f"steps:\n  - run: {c}\n    env:\n      A: b\n" for c in commands])
+        self.check("found", [f"steps:\n  - run: |\n      npm ci\n\n      {c}  # x; y\n" for c in commands])
+        self.check("found", ["steps:\n  - run: 'npm test'\n", "steps:\n  - \"run\": npm test\n", "steps:\n  - run: |-\n      npm test", "steps:\n  - run: &a |2\n      npm test"])
+
+    def test_the_line_is_shown_and_nothing_else(self):
+        folder = new_folder({self.FILE: "name: private words\non: push\njobs:\n  a:\n    steps:\n      - run: npm test -- k3y9f8a7b6c5d4e3f2a1 # more private words\n"})
+        details = row(folder, AUTOMATED).details
+        self.assertEqual(details[0], f"{self.FILE}, line 6: - run: npm test -- [hidden]")
+        self.assertNotIn("private", str(details))
+        long = row(new_folder({self.FILE: "- run: npm test " + "word/" * 200}), AUTOMATED)
+        self.assertEqual(long.status, "found")
+        self.assertLess(len(long.details[0]), 140)
+        unsure = row(new_folder({self.FILE: "- run: npm test --token=private\n"}), AUTOMATED)
+        self.assertEqual(unsure.details, [f"{self.FILE}, line 1: mentions tests or a test tool, but not as a plain command we know"])
+
+    def test_line_numbers_after_a_long_comment(self):
+        result = row(new_folder({"Jenkinsfile": "/* a\n b\n c */\nsh 'npm test'\n"}), AUTOMATED)
+        self.assertEqual(result.details[0], "Jenkinsfile, line 4: sh 'npm test'")
+
+    def test_comments_never_count(self):
         self.check("not found", [
-            "npm run build", "npm install test", "poetry install --with jest", "pip install pytest", "uv sync --group test", "echo npm test", "echo 'no pytest here'",
-            "npm run build # npm test", "./gradlew assembleAndroidTest", "./gradlew build -x test", "mvn package -DskipTests", "pytest --version", "cat tests/jest",
-            "node --check src/server.js", "docker build -t test .", "npm run build -- test", "pnpm --filter test build", "npm run lint",
-            "npm config set x y", "vendor/bin/pint", 'if [ "${{ github.ref }}" = "x" ]'])
+            "- run: npm run build\n# - run: npm test\n", "- run: npm run build # npm test; pytest\n", "- run: |\n    npm run build # x; npm test\n    # y; npm test\n",
+            "script:\n  # - npm test\n  - npm run build # x; npm test\n", "- run: |\n    echo 'a # b'  # npm test\n"])
+        self.check("not found", ["// sh 'npm test'\nsh 'npm run build'", "/*\n sh 'npm test'\n*/\nsh 'npm run build'", "/* a */ sh 'npm run build' // npm test; x"], "Jenkinsfile")
 
-    def test_scripts_we_do_not_follow(self):
+    def test_text_that_only_looks_like_a_command(self):
         self.check("couldn't check", [
-            "./scripts/ci.sh", "bash ci/run.sh", "make", "make ci", "npm run ci", "npm run validate", "python runtests.py", "composer run quality", "just verify",
-            "${{ matrix.command }}", "bundle exec rake"])
-        text = "jobs:\n  t:\n    uses: ./.github/workflows/other.yml\n"
-        result = row(new_folder({".github/workflows/a.yml": text}), AUTOMATED)
-        self.assertEqual(result.status, "couldn't check")
-        self.assertIn("scripts we didn't follow", result.details[0])
+            "- run: |\n    cat > x <<EOF\n    npm test\n    EOF\n", "- run: |\n    echo \"\n    npm test\n    \"\n", "- run: |\n    echo \\\n    npm test\n",
+            "- run: >\n    echo\n    npm test\n", "- run: echo\n    npm test\n", "- run: npm test\n    --listTests\n", "script:\n  - echo\n    npm test\n",
+            "script:\n  - npm test\n    --help\n", "script:\n  - >\n    echo\n    npm test\n", "- name: x\n  with:\n    text: |\n      - run: npm test\n      npm test\n",
+            "name: npm test\n", "env:\n  A: npm test\n", "- path: |\n    npm test\n", "paths:\n  - npm test\n", "a:\n  script:\n    - npm ci\n  paths:\n    - npm test\n",
+            "- run: |\n    <#\n    npm test\n    #>\n", "- run: 'echo # npm test'\n"])
+        self.check("couldn't check", ["echo '''\nsh 'npm test'\n'''", "echo \"sh 'npm test'\"", "sh 'echo \"//\" && npm test'",
+                                      "x = '/*'; sh 'npm run test:unit' // */"], "Jenkinsfile")
 
-    def test_only_commands_count(self):
-        text = """jobs:
-  test:
-    name: npm test
-    steps:
-      - uses: actions/cache@v4
-        with:
-          key: jest-cache
-          path: node_modules/jest
-      - name: Run pytest
-        run: npm run build
-      # - run: npm test
-      - run: |
-          # npm test
-          npm run build
-        env:
-          CHECK: npm test
-"""
-        self.assertEqual(status({".github/workflows/a.yml": text}, AUTOMATED), "not found")
-        self.assertEqual(status({".github/workflows/a.yml": text.replace("          npm run build\n", "          npm run build\n\n          npm test\n")}, AUTOMATED), "found")
-        self.assertEqual(status({"sub/.github/workflows/a.yml": "- run: npm test"}, AUTOMATED), "not found")
+    def test_commands_that_run_no_tests_are_not_found_tests(self):
+        for command in ["npm test --help", "npm test || true", "pytest --version", "pytest --co", "go test -c ./...", "cargo test --no-run", "dotnet test --list-tests",
+                        "mvn test -DskipTests", "./gradlew test --dry-run", "./gradlew build -x test", "echo npm test", "npm test -v", "mvn test -v", "npm install test",
+                        "docker build -t test .", "npm run build -- test", "php artisan test --list-tests", "test -f x"]:
+            self.check("couldn't check", [f"- run: {command}\n", f"- run: |\n    {command}\n"])
+
+    def test_hard_cases_are_not_called_missing(self):
+        self.check("couldn't check", [f"- run: {c}\n" for c in [
+            "npm run test:unit", "npm ci && npm test", "npx jest", "npx turbo run ci", "npm run ci", "npm run --silent quality", "yarn validate:all", "composer quality",
+            "make", "make ci", "just verify", "./ci.sh", "bash ci/run", "ci/run", "python run.py", "tox", "bundle exec rake", "mvn verify", "gradle build", "docker build .",
+            "$CMD", "npm run ${{ matrix.task }}", "%CMD%", "uv run nox", "npm run e2e", "npm run unit", "(cd web && bin/ci)"]])
+        self.check("couldn't check", [
+            "jobs:\n  a:\n    uses: ./.github/workflows/b.yml\n", "- uses: org/run-it@v1\n", "include:\n  - local: b.yml\n", "a:\n  trigger: group/project\n",
+            "- template: b.yml\n", "orbs:\n  node: x\n", "- task: Npm@1\n", "args: ['run', 'ci']\n", "a:\n  script:\n    - !reference [.b, script]\n", "script: *a\n",
+            ".a: &a\n  - ./ci.sh\nb:\n  script: *a\n", "- {name: a, run: npm test}\n", "script: [npm run build, npm test]\n", "x: " + "a" * 3000])
+        self.check("couldn't check", ["@Library('x') _\nstandardPipeline()", "standardPipeline()", "sh \"${cmd}\"", "sh '''\nnpm test\n'''", "sh './ci'", "load 'a.groovy'"], "Jenkinsfile")
+        self.check("couldn't check", ["language: node_js\n"], ".travis.yml")
+
+    def test_builds_that_never_mention_tests(self):
+        self.check("not found", ["name: Build\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+                                 "      - uses: shivammathur/setup-php@v2\n        with:\n          key: ${{ runner.os }}\n" + f"      - run: {c}\n"
+                                 for c in ["npm ci", "npm run build", "npm run lint", "yarn install --frozen-lockfile", "composer install", "npx tsc"]])
+        self.assertEqual(status({"a.py": "x = 1\n"}, AUTOMATED), "not found")
+        self.assertEqual(status({"sub/" + self.FILE: "- run: npm test"}, AUTOMATED), "not found")
+
+    def test_a_long_list_of_real_commands(self):
+        _, _, yes, no = re.split(r"(?m)^# .*\n", (Path(__file__).parent / "build-commands.txt").read_text())
+        self.assertEqual((len(yes.split("\n\n")[0].split("\n")), len(no.strip().split("\n"))), (115, 84))
+        for wrong, commands in (("not found", yes), ("found", no)):
+            for command in commands.strip().split("\n"):
+                for text in (f"steps:\n  - run: |\n      {command}\n", f"steps:\n  - run: {command}\n", f"a:\n  script:\n    - {command}\n"):
+                    result = handover.check_automation(handover.Folder([self.FILE], {self.FILE: text}, {}, [], 0))
+                    self.assertNotEqual(result.status, wrong, text)
+
+    def test_more_shapes_that_run_tests_are_never_called_missing(self):
+        for name, text in (
+                (self.FILE, "- run: &t npm test\n- run: *t\n"), (self.FILE, "- run: >\n    npm\n    test\n"), (self.FILE, "- run: |\n    ./gradlew \\\n      testDebug\n"),
+                (self.FILE, "- uses: cypress-io/github-action@v6\n"), (self.FILE, "- uses: gradle/gradle-build-action@v2\n  with:\n    arguments: test\n"),
+                (self.FILE, "- uses: a/emulator-runner@v2\n  with:\n    script: ./gradlew connectedCheck\n"), (self.FILE, "jobs:\n  t:\n    uses: 'o/r/.github/workflows/ci.yaml@main'\n"),
+                (".gitlab-ci.yml", ".t: &t\n  - npm test\nunit:\n  script: *t\n"), (".gitlab-ci.yml", ".t: &t\n  script:\n    - npm test\nunit:\n  <<: *t\n"),
+                (".circleci/config.yml", "orbs:\n  node: circleci/node@5\nworkflows:\n  a:\n    jobs:\n      - node/test\n"),
+                ("azure-pipelines.yml", "- task: DotNetCoreCLI@2\n  inputs:\n    command: test\n"), ("azure-pipelines.yml", "- task: VSTest@2\n"),
+                ("cloudbuild.yaml", "- name: node\n  entrypoint: npm\n  args: ['run', 'ci']\n"), ("Jenkinsfile", "sh label: 'Unit', script: 'npm test'"),
+                ("Jenkinsfile", "bat \"mvn -B test\""), ("Jenkinsfile", "sh 'echo \\'hi\\' && npm test'")):
+            result = handover.check_automation(handover.Folder([name], {name: text}, {}, [], 0))
+            self.assertNotEqual(result.status, "not found", text)
 
     def test_other_build_systems(self):
         for name, text in {
-                ".gitlab-ci.yml": "unit:\n  stage: test\n  script:\n    - npm ci\n    - npm test\n", "bitbucket-pipelines.yml": "script:\n- npm test\n",
-                ".circleci/config.yml": "steps:\n  - run:\n      name: Unit\n      command: |\n        npm test\n", ".travis.yml": "script: pytest\n",
-                "azure-pipelines.yml": "steps:\n- script: npm test\n", "buildspec.yml": "phases:\n  build:\n    commands:\n      - go test ./...\n",
-                "Jenkinsfile": "stage('x') { steps { sh 'npm ci'\n sh \"\"\"\n npm test\n\"\"\" } }"}.items():
-            self.assertEqual(status({name: text}, AUTOMATED), "found", name)
-            self.assertEqual(status({name: text.replace("test", "build").replace("pybuild", "true")}, AUTOMATED), "not found", name)
+                ".gitlab-ci.yml": "unit:\n  stage: x\n  script:\n    - npm ci\n    - npm test\n", "bitbucket-pipelines.yml": "script:\n- npm test\n",
+                ".circleci/config.yml": "steps:\n  - run:\n      name: Unit\n      command: |\n        npm test\n", ".travis.yml": "script: npm test\n",
+                "azure-pipelines.yml": "steps:\n- script: npm test\n  displayName: x\n", "buildspec.yml": "phases:\n  build:\n    commands:\n      - npm test\n",
+                "Jenkinsfile": "stage('x') { steps {\n  sh 'npm ci'\n  sh 'npm test'\n} }"}.items():
+            self.check("found", [text], name)
+            self.check("not found", [text.replace("npm test", "npm run build")], name)
+
+    def test_unsure_files_are_listed_with_the_most_useful_first(self):
+        files = {f".github/workflows/{n}.yml": "- run: make\n" for n in "abc"}
+        details = row(new_folder({**files, ".github/workflows/z.yml": "name: Tests\non: push\njobs: # x\n  - run: npm run test:unit\n"}), AUTOMATED).details
+        self.assertEqual(details[0], ".github/workflows/z.yml, line 4: mentions tests or a test tool, but not as a plain command we know")
+        self.assertEqual(details[-1], "1 more build file that we couldn't judge")
 
 
 class Files(unittest.TestCase):
@@ -190,6 +237,9 @@ class Files(unittest.TestCase):
         self.assertEqual(status({"package.json": "{not json"}, "Lockfiles"), "couldn't check")
         self.assertEqual(status({"requirements.txt": "flask==3.1.0\n# note\n-r more.txt\n"}, "Lockfiles"), "found")
         self.assertEqual(status({"requirements.txt": "flask==3.1.0\nrequests>=2\n"}, "Lockfiles"), "not found")
+
+    def test_a_version_of_python_is_not_the_version_of_a_package(self):
+        self.assertEqual(status({"requirements.txt": 'flask ; python_version == "3.8"\n'}, "Lockfiles"), "not found")
 
     def test_exact_versions(self):
         for line, expected in {"flask==3.*": "not found", "flask>=1": "not found", "flask>=1,==3.1": "found", "flask===3.1": "found", "flask==3.1 ; python_version>'3'": "found",
@@ -319,13 +369,59 @@ class OddFolders(unittest.TestCase):
         for name, files in {
                 "blank lines": {path: "\n" * many + "x", ".gitmodules": "\n" * many, "README.md": "\n" * many, "Jenkinsfile": "\n" * many},
                 "one long command": {path: "- run: " + "gradle " * 250_000, ".gitlab-ci.yml": "script: " + "npm run test- " * 130_000},
+                "from the review": {path: "script:\n" * 6_000, ".gitlab-ci.yml": "- run: ./gradlew test " + "-x=" * 600_000,
+                                    "requirements.txt": "a==" * 600_000 + "*", "b/requirements.txt": ("a==" * 600 + "*\n") * 1_000},
                 "lists": {path: "script:\n" + "- script:\n" * 20_000 + " - x\n" * 100_000, "go.mod": "require " + "a." * 900_000},
                 "quotes": {"Jenkinsfile": "sh '" * 400_000, "b/Gemfile": "gem " * 400_000, ".env.example": " " * many},
                 "spaces": {path: " " * many, "README.md": "# install" + " " * many, "tests/a.js": " " * many, "a.js": "{A}" + " " * many, ".gitmodules": " " * many},
                 "equals": {"README.md": "x\n" + "=" * many + "x", "pyproject.toml": "[" * many, "requirements.txt": "=" * many, "c/requirements.txt": "a" * many}}.items():
-            start = time.time()
+            start = time.process_time()
             self.assertEqual(run(new_folder(files))[0], 0)
-            self.assertLess(time.time() - start, 8, name)
+            self.assertLess(time.process_time() - start, 8, name)
+
+    def test_no_pattern_in_the_tool_is_slow(self):
+        """Feeds long repeated text to every pattern in handover.py. A slow one takes seconds here, a good one a few thousandths."""
+        uses = set()  # (pattern, the way it's used), because "match" and "fullmatch" only try one starting place
+        for call in ast.walk(ast.parse(Path(handover.__file__).read_text())):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+                name, way = call.func.value.id, call.func.attr
+                if name == "re" and way != "compile" and isinstance(call.args[0], ast.Constant):
+                    uses.add((re.compile(call.args[0].value, re.M if "re.M" in ast.unparse(call) else 0), way))
+                elif isinstance(getattr(handover, name, None), re.Pattern):
+                    uses.add((getattr(handover, name), way))
+        missing = {p for p in vars(handover).values() if isinstance(p, re.Pattern)} - {p for p, _ in uses}
+        self.assertEqual(missing, set())
+        uses |= {(p, "findall") for p in handover.READS_SETTING}
+        uses |= {(re.compile(p), way) for service in handover.SERVICES.values() for p, way in zip(service, ("fullmatch", "match", "search"))}
+        self.assertGreater(len(uses), 100)
+        units = ["a", "A", "1", " ", "\t", "\n", "=", "-", "/", "#", "*", "'", '"', "(", "{", "[", "<", "$", "%", ":", ",", ".", "@", "\\", "a==", "a=", "-x=", " -x=", "a/", "/a ",
+                 "a.", "a@", "a:", "a: ", "a ", "{a", "{A}", "${", "/*", "//", "#[", "&a ", "- ", "- - ", " #", "'\"", "\\'", "test", "npm run ", "npm test ", "npm test -- ", "run: ",
+                 "script:", "script:\n", "sh '", "sh ", "'''", "process.env", "env(", "[a]", "require a", "A_", "filter=", "\n ", "\n- ", " \n", "stripe-go", "paypal"]
+        slow = []
+        for pattern, way in uses:
+            for unit in units:
+                text = unit * (20_000 // len(unit))
+                for attempt in (text, text + "\0", text + "*", "a" + text + "\n*"):
+                    start = time.process_time()
+                    if way in ("match", "fullmatch"):
+                        getattr(pattern, way)(attempt)
+                    else:
+                        pattern.findall(attempt)
+                    if time.process_time() - start > 0.3:
+                        slow.append((pattern.pattern[:80], way, unit))
+        self.assertEqual(slow, [])
+
+    def test_very_long_lines_are_cut_before_any_pattern_runs(self):
+        folder = new_folder({"a.js": "process.env.FIRST_ONE;" + " " * 3000 + "process.env.SECOND_ONE\n", ".env.example": "LONG_ONE='" + "a" * 3000 + "'\nNEXT_ONE=1\n",
+                             "package.json": '{"dependencies": {' + " " * 3000 + '"stripe": "1"}}'})
+        found = handover.read_folder(folder)
+        self.assertLessEqual(max(len(line) for rel in ("a.js", ".env.example") for line in found.texts[rel].split("\n")), handover.LONG_LINE)
+        _, out, _ = run(folder)
+        self.assertIn("the rest of lines over 2,000 characters (2)", out)
+        self.assertIn("FIRST_ONE", out)
+        self.assertNotIn("SECOND_ONE", out)
+        self.assertIn("NEXT_ONE", out)  # the quote still closes
+        self.assertIn("Stripe (payments): package.json", out)
 
     def test_a_folder_we_cannot_open_is_not_called_empty(self):
         folder = new_folder({"a.py": "x = 1\n", "tests/test_a.py": "def test_a(): pass\n"})
@@ -456,19 +552,87 @@ class History(unittest.TestCase):
             os.chdir(here)
         self.assertEqual(row(folder, "Change history").status, "found")
 
+    def break_the_date(self, folder, ref, bad=""):
+        """Git won't write a change with a broken date, so this copies one and edits the copy."""
+        text = re.sub("(?m)^(committer .*?>).*", lambda m: m.group(1) + bad, git(folder, "cat-file", "commit", "HEAD")) + "\n"
+        git(folder, "update-ref", ref, git(folder, "hash-object", "-t", "commit", "-w", "--literally", "--stdin", send=text.encode()))
+
     def test_broken_dates(self):
         for bad in ("", " garbage", " 99999999999999999999999 +0000", " -5 +0000"):
-            for ref in ("refs/heads/main", "refs/heads/other"):
-                folder = self.project()
-                text = re.sub("(?m)^(committer .*?>).*", lambda m: m.group(1) + bad, git(folder, "cat-file", "commit", "HEAD")) + "\n"
-                git(folder, "update-ref", ref, git(folder, "hash-object", "-t", "commit", "-w", "--literally", "--stdin", send=text.encode()))
-                code, out, _ = run(folder)
-                self.assertEqual(code, 0)
-                self.assertIn("Languages and size: FOUND", out)
-                title = "Change history" if ref.endswith("main") else "Branches"
-                result = row(folder, title)
-                self.assertEqual(result.status, "couldn't check", (bad, ref))
-                self.assertIn("broken date", result.details[0])
+            folder = self.project()
+            write(folder, {"b.py": "y = 1\n", "c.py": "y = 1\n"})
+            save(folder, B, 1000, ["b.py"])
+            large_file_in_the_past(folder, "old.sql", handover.LARGE + 1, 900)
+            save(folder, B, 800, ["c.py"])
+            self.break_the_date(folder, "HEAD", bad)
+            branch(folder, "side", days_ago=400)
+            history = row(folder, "Change history")
+            self.assertEqual(history.status, "found", bad)
+            self.assertIn("4 changes on the open branch", history.details[0])
+            self.assertEqual(history.details[1], "1 change left out, because the date is missing or broken. A new copy won't fix this. Ask a developer to look at the history")
+            self.assertIn("1 change by 1 person", str(row(folder, "Who made").details))
+            old = row(folder, "Code with no change")
+            self.assertEqual(old.details, ["1 of 3 code files, oldest first: b.py", "We can't tell for 1 file, because of broken dates"])
+            self.assertIn("1 of 2 branches", row(folder, "Branches").details[0])
+            self.assertIn("old.sql", str(row(folder, "Files over").details))
+
+    def test_only_broken_dates(self):
+        folder = self.project()
+        git(folder, "checkout", "-q", "--orphan", "fresh")
+        save(folder, A, 3)
+        self.break_the_date(folder, "HEAD")
+        for title in ("Change history", "Who made", "Code with no change"):
+            self.assertEqual(row(folder, title).status, "couldn't check", title)
+        self.assertEqual(row(folder, "Branches").status, "found")
+        self.assertEqual(row(folder, "Files over").status, "not found")
+
+    def test_a_branch_with_a_broken_date(self):
+        folder = self.project()
+        branch(folder, "good", days_ago=400)
+        save(folder, A, 3)
+        self.break_the_date(folder, "refs/heads/bad")
+        details = row(folder, "Branches").details[0]
+        self.assertIn("2 of 3 branches", details)
+        self.assertIn("1 of them had no change for 6 months, and 1 had a broken date", details)
+        self.assertEqual(len(row(folder, "Change history").details), 1)
+
+    def test_links_in_the_hooks_folder_are_fine(self):
+        folder = self.project()
+        hooks = folder / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        (hooks / "pre-commit").symlink_to("/usr/bin/true")
+        self.assertEqual(row(folder, "Change history").status, "found")
+        deeper = folder / ".git" / "refs" / "hooks"
+        deeper.mkdir()
+        (deeper / "x").symlink_to("/usr/bin/true")
+        self.assertIn("links to other places", row(folder, "Change history").details[0])
+
+    def test_git_files_that_vanish_or_cannot_be_read(self):
+        folder, real = self.project(), os.lstat
+
+        def lstat(path, *args, **more):
+            if str(path).endswith("HEAD"):
+                raise PermissionError(13, "no", str(path))
+            return real(path, *args, **more)
+        with mock.patch.object(handover.os, "lstat", lstat):
+            result = row(folder, "Change history")
+        self.assertEqual(result.status, "couldn't check")
+        self.assertIn("can't be opened", result.details[0])
+
+    def test_the_12_months_start_at_the_newest_change(self):
+        folder = self.project()  # A, 30 days ago
+        save(folder, B, 30 + 364)
+        save(folder, C, 30 + 366)
+        self.assertIn("In the 12 months before that: 2 changes by 2 people", row(folder, "Who made").details)
+
+    def test_one_word_names_do_not_join_people(self):
+        folder = self.project()
+        save(folder, ("sam", "sam1@example.com"), 9)
+        save(folder, ("sam", "sam2@example.com"), 8)
+        self.assertIn("3 changes by 3 people", str(row(folder, "Who made").details))
+        save(folder, ("Sam Full", "sam1@example.com"), 7)
+        save(folder, ("sam full", "sam2@example.com"), 6)
+        self.assertIn("5 changes by 2 people", str(row(folder, "Who made").details))
 
     def test_merges(self):
         folder = self.project()

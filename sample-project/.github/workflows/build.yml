@@ -6,5 +6,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check that the code can be read
-        run: node --check web/src/server.js
+        run: npm run lint
+        working-directory: web
       # - run: npm test

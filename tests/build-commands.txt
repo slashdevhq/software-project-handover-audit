@@ -1,0 +1,204 @@
+# Commands used by test_handover.py. They are never run
+
+# These run tests, so the answer must never be "not found"
+npm run test -- --coverage
+npm run unit-test
+npm run test_ci
+npm run testCI
+npm run coverage
+npm run ci:test
+npm run jest
+npm run cypress:run
+yarn jest
+yarn --cwd web test
+npm run test --workspaces --if-present
+npm run --workspace=web test
+npm --workspace=web test
+pnpm --filter=web test
+pnpm --filter ./web run test
+pnpm run -r test
+yarn nx affected --target=test
+yarn nx affected -t lint test build
+yarn nx affected:test
+yarn nx test web
+yarn nx run web:test
+yarn lerna run test
+yarn turbo run build test
+yarn turbo run lint --filter=web test
+yarn workspaces foreach run test
+docker compose run --rm web npm test
+docker-compose run web bundle exec rspec
+docker run --rm img pytest
+docker exec app php artisan test
+poetry run pytest
+uv run pytest
+python3.12 -m pytest
+coverage run -m pytest
+coverage run manage.py test
+python setup.py test
+python -m django test
+django-admin test
+nox -s tests
+pdm run test
+php -d memory_limit=-1 vendor/bin/phpunit
+php -d memory_limit=-1 artisan test
+XDEBUG_MODE=coverage vendor/bin/pest --parallel
+./vendor/bin/simple-phpunit
+vendor/bin/codecept run
+composer run-script test
+composer tests
+bin/rails test:system
+rake spec
+bundle exec rake spec
+bundle exec rake test
+bundle exec parallel_rspec
+bin/rspec
+go test -race -v ./...
+CGO_ENABLED=0 go test ./...
+cargo nextest run
+cargo test --workspace --all-features
+cargo +nightly test
+mvn clean verify -Pci
+mvn -q -DskipITs verify
+./mvnw -B package --file pom.xml
+gradle clean build
+./gradlew clean test --info
+./gradlew allTests
+./gradlew jacocoTestReport
+sbt test
+sbt +test
+sbt "testOnly x"
+sbt clean coverage test
+mix test
+bazel test //...
+swift test
+xcodebuild test -scheme X
+xcodebuild clean build test
+set -o pipefail && xcodebuild test -scheme X
+fastlane ios test
+fastlane ios unit_tests
+flutter test --coverage
+melos run test
+dart test
+dotnet test Foo.sln -c Release
+dotnet vstest a.dll
+npm run e2e
+yarn playwright test --project=chromium
+yarn cypress run --record
+xvfb-run -a npm test
+timeout 10m npm test
+nice npm test
+sudo -E npm test
+env CI=true npm test
+(cd web && npm test)
+if ! npm test; then exit 1; fi
+! npm test
+make -C web test
+make unit-test
+make test-unit
+make tests
+make build test
+make -j4 test
+just test
+task go:test
+tox -e py312
+hatch test
+deno task test
+ctest --output-on-failure
+node --test test/
+node --experimental-vm-modules node_modules/jest/bin/jest.js
+node_modules/.bin/jest
+yarn c8 mocha
+yarn nyc --reporter=lcov mocha
+ginkgo ./...
+cabal test
+stack test
+bats tests
+uv run python manage.py test
+vendor/bin/sail artisan test
+
+# These don't run tests, so the answer must never be "found"
+npm run build:test-page
+npm run lint:test
+npm run typecheck
+npm run storybook
+npm run deploy:test
+npm run seed test
+npm publish --tag test
+npm version test
+yarn eslint test
+yarn tsc -p test
+yarn prettier --check tests
+yarn build --mode test
+docker compose -f docker-compose.test.yml build
+docker compose up -d test
+docker compose logs pytest
+docker build -f Dockerfile.test -t app:test .
+docker push app:test
+git checkout test
+aws s3 cp build s3://test
+kubectl -n test apply -f x
+helm upgrade test ./chart
+terraform plan -var env=test
+test -f package.json
+rm -rf test
+ruff check tests
+mypy tests
+black --check tests
+isort pytest
+pre-commit run --all-files
+bundle exec rails db:test:prepare
+RAILS_ENV=test bin/rails db:schema:load
+bundle exec rake db:migrate RAILS_ENV=test
+bundle exec rubocop
+bundle exec rake assets:precompile
+cargo build --tests
+cargo clippy --tests
+cargo test --no-run
+go vet ./...
+go build ./cmd/test
+dotnet build Foo.Tests.csproj
+dotnet build test
+dotnet publish test
+flutter build apk --flavor test
+./gradlew assembleDebug
+./gradlew assembleTest
+./gradlew build -x test -x check
+./gradlew spotlessCheck
+./gradlew lint
+./gradlew compileTestKotlin
+./gradlew testClasses
+mvn deploy -DskipTests=true
+mvn -Dmaven.test.skip=true package
+mvn test-compile
+xcodebuild build-for-testing
+xcodebuild -scheme Test build
+xcodebuild archive -scheme test
+fastlane beta
+php artisan migrate --env=testing
+php artisan make:test FooTest
+composer validate --strict
+make build ENV=test
+make clean
+pytest --co
+pytest --collect-only
+jest --listTests
+jest --clearCache
+yarn cypress verify
+yarn nyc report
+yarn webpack --env test
+yarn vite build --mode test
+yarn nx build test
+yarn nx run-many -t build --projects=test
+yarn nx lint test
+yarn turbo run build --filter=test
+yarn ng build test
+yarn workspace test build
+pnpm --filter "./test" build
+pnpm -C test build
+tar czf test.tgz jest
+zip -r x.zip jest
+codecov -F pytest
+python -m build
+find . -name jest
+node build.js test
