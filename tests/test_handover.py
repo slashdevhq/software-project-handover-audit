@@ -182,6 +182,39 @@ class AutomatedBuild(unittest.TestCase):
                                       "strategy:\n  matrix:\n    command:\n      - npm test\n"])
         self.check("found", ["steps:\n  - env:\n      script: x\n    run: npm test\n"])
 
+    def test_a_build_file_we_could_not_read(self):
+        folder = new_folder({self.FILE: "#" * (handover.MAX_READ + 1)})
+        self.assertEqual(row(folder, AUTOMATED)[1:3], ("couldn't check", [f"{self.FILE}: we couldn't read this build file"]))
+        write(folder, {".gitlab-ci.yml": "a:\n  script: npm ci\n"})
+        self.assertEqual(row(folder, AUTOMATED).status, "couldn't check")
+        write(folder, {".gitlab-ci.yml": "a:\n  script: npm test\n"})
+        self.assertEqual(row(folder, AUTOMATED).status, "found")
+        locked = new_folder({self.FILE: "- run: npm ci\n"})
+        (locked / self.FILE).chmod(0)
+        try:
+            if os.access(locked / self.FILE, os.R_OK):
+                self.skipTest("running as an administrator")
+            result = row(locked, AUTOMATED)
+            self.assertEqual(result.status, "couldn't check")
+            self.assertIn("couldn't read this build file", result.details[0])
+        finally:
+            (locked / self.FILE).chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+    def test_a_build_file_with_no_steps(self):
+        for text in ("", "# - run: npm test\n", "name: Build\non: push\n"):
+            result = row(new_folder({self.FILE: text}), AUTOMATED)
+            self.assertEqual(result[1:3], ("not found", [f"{self.FILE}: a build file with no steps in it"]), text)
+        both = row(new_folder({self.FILE: "", ".gitlab-ci.yml": "a:\n  script: npm ci\n"}), AUTOMATED)
+        self.assertEqual(both.details, [".gitlab-ci.yml: there's an automated build, but it only has steps like install, build and lint",
+                                        f"{self.FILE}: a build file with no steps in it"])
+        self.assertIn("only has steps", row(new_folder({self.FILE: "- uses: actions/checkout@v4\n"}), AUTOMATED).details[0])
+
+    def test_any_key_ending_in_script_is_a_command(self):
+        start = "a:\n  hooks:\n    pre_get_sources_script:"
+        self.check("couldn't check", [f"{start} ./ci\n", f"{start}\n      - npm ci\n      - ./ci\n", f"{start} |\n      ./ci\n", "a:\n  inlineScript: ci\n"], ".gitlab-ci.yml")
+        self.check("not found", [f"{start} npm ci\n"], ".gitlab-ci.yml")
+        self.check("found", [f"{start}\n      - npm test\n"], ".gitlab-ci.yml")
+
     def test_builds_with_only_harmless_steps(self):
         self.check("not found", ["---\nname: Build\non:\n  push:\n    branches:\n      - main\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
                                  "      - uses: actions/setup-node@v4\n        with:\n          key: ${{ runner.os }}\n" + f"      - run: {c}\n"
@@ -195,6 +228,7 @@ class AutomatedBuild(unittest.TestCase):
     def test_a_long_list_of_real_commands(self):
         _, _, yes, no = re.split(r"(?m)^# .*\n", (Path(__file__).parent / "build-commands.txt").read_text())
         self.assertEqual((len(yes.split("\n\n")[0].split("\n")), len(no.strip().split("\n"))), (115, 84))
+        self.assertIn(f"the {115 + 84} commands in [this list]", (REPO / "README.md").read_text())
         for wrong, commands in (("not found", yes), ("found", no)):
             for command in commands.strip().split("\n"):
                 for text in (f"steps:\n  - run: |\n      {command}\n", f"steps:\n  - run: {command}\n", f"a:\n  script:\n    - {command}\n"):

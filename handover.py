@@ -378,9 +378,10 @@ def yaml_lines(text):
         if values is not None and column <= values:
             values = None
         a_name = dashes and not key and data is not None and indent >= data
-        command = (key in COMMAND_KEYS or value.startswith("&") or not key and not a_name
+        runs = key and (key in COMMAND_KEYS or key.lower().endswith("script"))
+        command = (runs or value.startswith("&") or not key and not a_name
                    or value[:1] in ("{", "[") and key not in DATA_KEYS)
-        alone = (key in COMMAND_KEYS or in_list) and values is None
+        alone = (runs or in_list) and values is None
         if dashes and key and key not in STEP_KEYS:
             yield number, line, line.strip(), False
         block = column if re.fullmatch(r"(?:&\S+[ \t]+)?[|>][-+\d]*", value) else None
@@ -388,7 +389,7 @@ def yaml_lines(text):
             yield number, line, value if command else None, alone and after <= column
         else:
             command, alone = key not in DATA_KEYS | TEXT_KEYS, alone and "|" in value  # after ">", the lines become one long command
-        listed = column if key in COMMAND_KEYS and not value else listed if in_list else None
+        listed = column if runs and not value else listed if in_list else None
         data = column if key in DATA_KEYS and not value else data if a_name else None
         if key in VALUES and values is None:
             values = column
@@ -396,18 +397,22 @@ def yaml_lines(text):
 
 def check_automation(f):
     title, question = "Automated build that runs the tests", "What has to pass before a change goes live, and who can skip it?"
-    builds = [r for r in f.texts if is_ci(r)]
+    builds = [r for r in f.files if is_ci(r)]
     if not builds:
         return Row(title, MISSING, ["No automated build file that we know. It may be set up on a website instead"], question)
-    unsure = []
+    unsure, with_steps = [], set()
     for rel in builds:
-        text, why = f.texts[rel], []  # what we can't judge, with the most useful reason first
-        if any(len(line) > LONG_LINE for line in text.split("\n")):
+        text, why = f.texts.get(rel), []  # what we can't judge, with the most useful reason first
+        if text is None:
+            text, why = "", [(2, 0, "we couldn't read this build file")]
+        elif any(len(line) > LONG_LINE for line in text.split("\n")):
             text, why = "", [(2, 0, "has a very long line, so we didn't read it")]
         elif base(rel).lower().startswith("cloudbuild") or base(rel).lower() == ".travis.yml" and not re.search(r"(?m)^[ \t]*script[ \t]*:", text):
             why.append((2, 0, "leaves what it runs to a ready-made step"))
         for number, line, command, alone in (yaml_lines if rel.lower().endswith("ml") else jenkins_lines)(text):
             command = command and command.strip("'\"")
+            if command or "uses" in line:
+                with_steps.add(rel)
             known = alone and command and PLAIN.fullmatch(command)
             if known:
                 return Row(title, FOUND, [f"{rel}, line {number}: {known.group(1)}", "We can't see if it's switched on or passing"], question)
@@ -423,7 +428,9 @@ def check_automation(f):
         notes = [rel + (f", line {number}" if number else "") + f": {reason}" for _, number, reason, rel in sorted(unsure)]
         return Row(title, UNKNOWN, notes[:3] + ([f"{plural(len(notes) - 3, 'more build file')} that we couldn't judge"] if notes[3:] else []),
                    "Does the automated build run the tests? Please show us the latest run, and the line where they pass.")
-    return Row(title, MISSING, [f"{some(builds)}: there's an automated build, but it only has steps like install, build and lint"], question)
+    empty = [rel for rel in builds if rel not in with_steps]
+    notes = [f"{some(sorted(with_steps))}: there's an automated build, but it only has steps like install, build and lint"] if with_steps else []
+    return Row(title, MISSING, notes + ([f"{some(empty)}: a build file with no steps in it"] if empty else []), question)
 
 
 def check_migrations(f):
